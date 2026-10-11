@@ -3,7 +3,7 @@ import logging
 import time
 from typing import Any
 from curl_cffi import requests
-from models.home import Home
+from agent.models.home import Home
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +39,7 @@ class AbstractParser(ABC):
 
         self.session = session or requests.Session(impersonate="chrome")
         self.session.headers.update(default_headers)
-        logger.info("[%s.__init__ | Крок 1] HTTP-сесію ініціалізовано (max_pages=%s, max_items=%s)", 
+        logger.info("[%s.__init__ | Крок 1] HTTP-сесію ініціалізовано (max_pages=%s, max_items=%s)",
                     self.__class__.__name__, max_pages, max_items)
 
     def _fetch_page(self, url: str, referer: str | None = None) -> str:
@@ -48,7 +48,7 @@ class AbstractParser(ABC):
         req_headers = {"Referer": referer} if referer else {}
         response = self.session.get(url, headers=req_headers, timeout=self.timeout)
         response.raise_for_status()
-        logger.info("[%s._fetch_page | Крок 2] Отримано відповідь (статус=%d, розмір=%d байт)", 
+        logger.info("[%s._fetch_page | Крок 2] Отримано відповідь (статус=%d, розмір=%d байт)",
                     self.__class__.__name__, response.status_code, len(response.text))
         return response.text
 
@@ -70,7 +70,7 @@ class AbstractParser(ABC):
     def get(self, city: str, price_from: int = 0, price_to: int = 100000, **filters: Any) -> list[Home]:
         """Отримує список квартир з урахуванням додаткових фільтрів, заходить на кожну та збирає повну інформацію."""
         cls_name = self.__class__.__name__
-        logger.info("[%s.get | Крок 1] Старт парсингу (місто=%s, ціна=%d..%d, фільтри=%s)", 
+        logger.info("[%s.get | Крок 1] Старт парсингу (місто=%s, ціна=%d..%d, фільтри=%s)",
                     cls_name, city, price_from, price_to, filters)
         homes: list[Home] = []
         visited_urls: set[str] = set()
@@ -88,7 +88,7 @@ class AbstractParser(ABC):
             search_url = self._build_search_url(city, price_from, price_to, page=page, **filters)
             search_html = self._fetch_page(search_url, referer=self.base_url or None)
             listing_urls = self._parse_listing_urls(search_html)
-            logger.info("[%s.get | Крок 4] Знайдено %d посилань на оголошення на сторінці №%d", 
+            logger.info("[%s.get | Крок 4] Знайдено %d посилань на оголошення на сторінці №%d",
                         cls_name, len(listing_urls), page)
 
             if not listing_urls:
@@ -107,7 +107,7 @@ class AbstractParser(ABC):
                     detail_html = self._fetch_page(url, referer=search_url)
                     home = self._parse_home_detail(detail_html, url)
                     homes.append(home)
-                    logger.info("[%s.get | Крок 6.%d] Зібрано оголошення: '%s' (%s %s, %s м², %s кімн.)", 
+                    logger.info("[%s.get | Крок 6.%d] Зібрано оголошення: '%s' (%s %s, %s м², %s кімн.)",
                                 cls_name, idx, home.name, home.price, home.currency, home.area, home.rooms)
 
                     if self.max_items and len(homes) >= self.max_items:

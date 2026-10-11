@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Рієлтор • Пошук нерухомості</title>
+    <link rel="stylesheet" href="/frontend/styles.css">
+    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+</head>
+<body>
+    <header>
+        <div class="brand">
+            <div class="brand-icon">🏠</div>
+            <div class="brand-title">
+                <h1>AI Агент Нерухомості</h1>
+                <p>Ollama (qwen2.5:14b) • Автоматичний парсинг OLX</p>
+            </div>
+        </div>
+        <button class="btn-reset" onclick="resetChat()">Очистити чат</button>
+    </header>
+
+    <main id="chat-container">
+        <div class="message-row bot">
+            <div class="avatar">🤖</div>
+            <div class="bubble">
+                Привіт! Я AI-агент з підбору нерухомості. Опиши, яку квартиру ти шукаєш (місто, район, вулицю, бюджет, кількість кімнат, поверх, чи можна з тваринами), і я сам знайду та проаналізую актуальні оголошення!
+            </div>
+        </div>
+    </main>
+
+    <div class="chips-bar">
+        <div class="chip" onclick="useChip('Шукаю 1- або 2-кімнатну квартиру у Львові від 10000 до 20000 грн, не перший поверх, бажано без комісії')">
+            Львів • 1-2 кімн. до 20 000 грн
+        </div>
+        <div class="chip" onclick="useChip('Знайди квартиру у Львові в районі Сихів або Франківський до 18000 грн, де можна з котиком')">
+            Львів (Сихів/Франківський) • з котиком
+        </div>
+        <div class="chip" onclick="useChip('Яка з цих квартир має найкраще співвідношення ціни та площі?')">
+            Порівняти знайдені варіанти
+        </div>
+    </div>
+
+    <footer class="input-area">
+        <div class="input-wrapper">
+            <textarea
+                id="query-input"
+                rows="1"
+                placeholder="Напишіть, яку квартиру шукаєте (Enter — відправити, Shift+Enter — новий рядок)..."
+            ></textarea>
+            <button id="send-btn" class="send-btn" onclick="sendMessage()">Знайти</button>
+        </div>
+    </footer>
+
+    <script src="/frontend/app.js"></script>
+</body>
+</html>

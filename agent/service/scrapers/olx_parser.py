@@ -5,8 +5,8 @@ from typing import Any
 from urllib.parse import quote, urlencode, urljoin
 from bs4 import BeautifulSoup
 
-from models.home import Home
-from service.scrapers.abstract_parser import AbstractParser
+from agent.models.home import Home
+from agent.service.scrapers.abstract_parser import AbstractParser
 
 logger = logging.getLogger(__name__)
 

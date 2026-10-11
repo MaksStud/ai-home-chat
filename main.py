@@ -1,12 +1,16 @@
-from service.llm.agent import OllamaService
+from pathlib import Path
+from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
+import uvicorn
 
-agent = OllamaService()
+from backend.router import router
 
-query = (
-    "Шукаю 1- або 2-кімнатну квартиру у Львові (бажано Франківський район або Сихів) "
-    "з бюджетом від 10000 до 22000 грн, площею від 38 м², не на першому поверсі, "
-    "де можна з котиком і бажано без комісії."
-)
+app = FastAPI(title="AI Real Estate Agent")
 
-response = agent.ask(query=query)
-print(response)
+FRONTEND_DIR = Path(__file__).resolve().parent / "frontend"
+app.mount("/frontend", StaticFiles(directory=FRONTEND_DIR), name="frontend")
+app.include_router(router)
+
+
+if __name__ == "__main__":
+    uvicorn.run("main:app", host="127.0.0.1", port=8000, reload=True)
