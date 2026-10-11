@@ -1,6 +1,7 @@
 from abc import ABC, abstractmethod
 import logging
 import time
+from typing import Any
 from curl_cffi import requests
 from models.home import Home
 
@@ -13,13 +14,8 @@ class AbstractParser(ABC):
     base_url: str = ""
 
     def __init__(
-        self,
-        timeout: int = 15,
-        max_pages: int = 1,
-        max_items: int | None = None,
-        delay: float = 1.0,
-        headers: dict[str, str] | None = None,
-        session: requests.Session | None = None,
+        self, timeout: int = 15, max_pages: int = 1, max_items: int | None = None,
+        delay: float = 1.0, headers: dict[str, str] | None = None, session: requests.Session | None = None,
     ) -> None:
         self.timeout = timeout
         self.max_pages = max_pages
@@ -43,7 +39,8 @@ class AbstractParser(ABC):
 
         self.session = session or requests.Session(impersonate="chrome")
         self.session.headers.update(default_headers)
-        logger.info("[%s.__init__ | Крок 1] HTTP-сесію ініціалізовано (max_pages=%s, max_items=%s)", self.__class__.__name__, max_pages, max_items)
+        logger.info("[%s.__init__ | Крок 1] HTTP-сесію ініціалізовано (max_pages=%s, max_items=%s)", 
+                    self.__class__.__name__, max_pages, max_items)
 
     def _fetch_page(self, url: str, referer: str | None = None) -> str:
         """Завантажує HTML-код сторінки через сесію зі збереженням cookies та Referer."""
@@ -51,13 +48,12 @@ class AbstractParser(ABC):
         req_headers = {"Referer": referer} if referer else {}
         response = self.session.get(url, headers=req_headers, timeout=self.timeout)
         response.raise_for_status()
-        logger.info("[%s._fetch_page | Крок 2] Отримано відповідь (статус=%d, розмір=%d байт)", self.__class__.__name__, response.status_code, len(response.text))
+        logger.info("[%s._fetch_page | Крок 2] Отримано відповідь (статус=%d, розмір=%d байт)", 
+                    self.__class__.__name__, response.status_code, len(response.text))
         return response.text
 
     @abstractmethod
-    def _build_search_url(
-        self, city: str, price_from: int, price_to: int, page: int = 1
-    ) -> str:
+    def _build_search_url(self, city: str, price_from: int, price_to: int, page: int = 1, **filters: Any) -> str:
         """Формує URL сторінки пошуку з фільтрами для конкретного сервісу (OLX, DOM.RIA тощо)."""
         pass
 
@@ -71,10 +67,11 @@ class AbstractParser(ABC):
         """Етап 2: Парсить сторінку конкретної квартири та повертає об'єкт Home."""
         pass
 
-    def get(self, city: str, price_from: int, price_to: int) -> list[Home]:
-        """Отримує список квартир, заходить на кожну через сесію та збирає повну інформацію."""
+    def get(self, city: str, price_from: int = 0, price_to: int = 100000, **filters: Any) -> list[Home]:
+        """Отримує список квартир з урахуванням додаткових фільтрів, заходить на кожну та збирає повну інформацію."""
         cls_name = self.__class__.__name__
-        logger.info("[%s.get | Крок 1] Старт парсингу (місто=%s, ціна=%d..%d)", cls_name, city, price_from, price_to)
+        logger.info("[%s.get | Крок 1] Старт парсингу (місто=%s, ціна=%d..%d, фільтри=%s)", 
+                    cls_name, city, price_from, price_to, filters)
         homes: list[Home] = []
         visited_urls: set[str] = set()
 
@@ -88,10 +85,11 @@ class AbstractParser(ABC):
 
         for page in range(1, self.max_pages + 1):
             logger.info("[%s.get | Крок 3] Формування та завантаження сторінки пошуку №%d", cls_name, page)
-            search_url = self._build_search_url(city, price_from, price_to, page)
+            search_url = self._build_search_url(city, price_from, price_to, page=page, **filters)
             search_html = self._fetch_page(search_url, referer=self.base_url or None)
             listing_urls = self._parse_listing_urls(search_html)
-            logger.info("[%s.get | Крок 4] Знайдено %d посилань на оголошення на сторінці №%d", cls_name, len(listing_urls), page)
+            logger.info("[%s.get | Крок 4] Знайдено %d посилань на оголошення на сторінці №%d", 
+                        cls_name, len(listing_urls), page)
 
             if not listing_urls:
                 break
@@ -104,11 +102,13 @@ class AbstractParser(ABC):
                 try:
                     if self.delay > 0:
                         time.sleep(self.delay)
-                    logger.info("[%s.get | Крок 5.%d] Парсинг деталей оголошення (%d/%s): %s", cls_name, idx, len(homes) + 1, self.max_items or "∞", url)
+                    logger.info("[%s.get | Крок 5.%d] Парсинг деталей оголошення (%d/%s): %s", 
+                                cls_name, idx, len(homes) + 1, self.max_items or "∞", url)
                     detail_html = self._fetch_page(url, referer=search_url)
                     home = self._parse_home_detail(detail_html, url)
                     homes.append(home)
-                    logger.info("[%s.get | Крок 6.%d] Зібрано оголошення: '%s' (%s %s, %s м², %s кімн.)", cls_name, idx, home.name, home.price, home.currency, home.area, home.rooms)
+                    logger.info("[%s.get | Крок 6.%d] Зібрано оголошення: '%s' (%s %s, %s м², %s кімн.)", 
+                                cls_name, idx, home.name, home.price, home.currency, home.area, home.rooms)
 
                     if self.max_items and len(homes) >= self.max_items:
                         logger.info("[%s.get | Завершено] Досягнуто ліміту max_items=%d", cls_name, self.max_items)

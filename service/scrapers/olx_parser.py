@@ -1,10 +1,14 @@
 import json
+import logging
 import re
-from urllib.parse import urlencode, urljoin
+from typing import Any
+from urllib.parse import quote, urlencode, urljoin
 from bs4 import BeautifulSoup
 
 from models.home import Home
 from service.scrapers.abstract_parser import AbstractParser
+
+logger = logging.getLogger(__name__)
 
 
 class OlxParser(AbstractParser):
@@ -39,11 +43,17 @@ class OlxParser(AbstractParser):
         "черкаси": "cherkassy",
     }
 
+    ROOMS_MAP: dict[int, str] = {
+        1: "odnokomnatnye",
+        2: "dvuhkomnatnye",
+        3: "trehkomnatnye",
+        4: "chetyrehkomnatnye",
+        5: "pyatikomnatnye",
+    }
+
     def __init__(
-        self,
-        category_path: str = "/d/uk/nedvizhimost/kvartiry/dolgosrochnaya-arenda-kvartir",
-        currency: str = "UAH",
-        **kwargs,
+        self, category_path: str = "/d/uk/nedvizhimost/kvartiry/dolgosrochnaya-arenda-kvartir",
+        currency: str = "UAH", **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
         self.category_path = category_path.rstrip("/")
@@ -53,20 +63,72 @@ class OlxParser(AbstractParser):
         clean_city = city.strip().lower()
         return self.CITY_SLUGS.get(clean_city, clean_city)
 
-    def _build_search_url(
-        self, city: str, price_from: int, price_to: int, page: int = 1
-    ) -> str:
+    def _build_search_url(self, city: str, price_from: int, price_to: int, page: int = 1, **filters: Any) -> str:
         city_slug = self._resolve_city_slug(city)
-        params: dict[str, str | int] = {
-            "currency": self.currency,
-            "search[filter_float_price:from]": price_from,
-            "search[filter_float_price:to]": price_to,
-        }
+        params: dict[str, str | int | float] = {"currency": self.currency}
+
+        if price_from > 0:
+            params["search[filter_float_price:from]"] = price_from
+        if price_to > 0:
+            params["search[filter_float_price:to]"] = price_to
+
+        # Кількість кімнат (1..5, одне число або список)
+        rooms = filters.get("rooms")
+        if rooms:
+            rooms_list = [rooms] if isinstance(rooms, int) else list(rooms)
+            for idx, r in enumerate(rooms_list):
+                room_slug = self.ROOMS_MAP.get(int(r))
+                if room_slug:
+                    params[f"search[filter_enum_number_of_rooms_string][{idx}]"] = room_slug
+
+        # Загальна площа та площа кухні (м²)
+        if filters.get("area_from"):
+            params["search[filter_float_total_area:from]"] = filters["area_from"]
+        if filters.get("area_to"):
+            params["search[filter_float_total_area:to]"] = filters["area_to"]
+        if filters.get("kitchen_area_from"):
+            params["search[filter_float_kitchen_area:from]"] = filters["kitchen_area_from"]
+
+        # Поверх та поверховість будинку
+        if filters.get("floor_from"):
+            params["search[filter_float_floor:from]"] = filters["floor_from"]
+        if filters.get("floor_to"):
+            params["search[filter_float_floor:to]"] = filters["floor_to"]
+        if filters.get("total_floors_from"):
+            params["search[filter_float_total_floors:from]"] = filters["total_floors_from"]
+        if filters.get("total_floors_to"):
+            params["search[filter_float_total_floors:to]"] = filters["total_floors_to"]
+
+        # Без комісії та тільки від власника
+        if filters.get("no_commission"):
+            params["search[filter_bool_commission]"] = 1
+        if filters.get("only_owner"):
+            params["search[private_business]"] = "private"
+
+        # Дозволено з тваринами
+        if filters.get("pets_allowed"):
+            for idx, pet_val in enumerate(["yes_cat", "yes_small_dog", "yes_medium_dog", "yes_other"]):
+                params[f"search[filter_enum_pets][{idx}]"] = pet_val
+
         if page > 1:
             params["page"] = page
 
+        # Формування текстового пошуку в URL (/q-.../) для району, вулиці, ЖК або ключових слів
+        query_parts: list[str] = []
+        for key in ("district", "street", "search_query"):
+            val = filters.get(key)
+            if val and str(val).strip():
+                query_parts.append(str(val).strip())
+
+        q_segment = ""
+        if query_parts:
+            clean_q = "-".join(query_parts).replace(" ", "-")
+            q_segment = f"q-{quote(clean_q)}/"
+
         query = urlencode(params)
-        return f"{self.base_url}{self.category_path}/{city_slug}/?{query}"
+        final_url = f"{self.base_url}{self.category_path}/{city_slug}/{q_segment}?{query}"
+        logger.info("[OlxParser._build_search_url | Крок 1] Сформовано пошуковий URL: %s", final_url)
+        return final_url
 
     def _parse_listing_urls(self, search_html: str) -> list[str]:
         soup = BeautifulSoup(search_html, "lxml")
