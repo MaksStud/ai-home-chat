@@ -28,3 +28,13 @@ class Evaluation(BaseModel):
 class Clarification(BaseModel):
     """Уточнюючі запити для наступної ітерації."""
     queries: list[str] = Field(description="1-3 нових уточнюючих запити для пошуку")
+
+
+class HallucinationCheck(BaseModel):
+    """Результат перевірки фінальної відповіді на галюцинації та несуперечливість."""
+    consistent: bool = Field(description="true, якщо відповідь повністю підтверджується контекстом і не суперечить йому")
+    score: int = Field(ge=0, le=100, description="Ступінь обґрунтованості відповіді контекстом, 0-100")
+    issues: list[str] = Field(
+        default_factory=list,
+        description="Конкретні твердження з відповіді, яких немає в контексті або які йому суперечать",
+    )

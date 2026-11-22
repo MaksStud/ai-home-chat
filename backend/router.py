@@ -77,4 +77,6 @@ def graph_ask(payload: GraphAskRequest) -> GraphAskResponse:
         score_history=state.get("score_history", []),
         sub_results=[dict(r) for r in state.get("sub_results", [])],
         fetch_report=state.get("fetch_report", ""),
+        hallucination_check=state.get("hallucination_check", {}),
+        answer_versions=state.get("answer_versions", []),
     )

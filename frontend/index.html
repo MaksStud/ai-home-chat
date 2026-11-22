@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>AI Рієлтор • Пошук нерухомості</title>
     <link rel="stylesheet" href="/frontend/styles.css">
-    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
 </head>
 <body>
     <header>
@@ -13,17 +13,37 @@
             <div class="brand-icon">🏠</div>
             <div class="brand-title">
                 <h1>AI Агент Нерухомості</h1>
-                <p>Ollama (qwen2.5:14b) • Автоматичний парсинг OLX</p>
+                <p>LangGraph • Ollama • MongoDB Vector Search • перевірка на галюцинації</p>
             </div>
         </div>
-        <button class="btn-reset" onclick="resetChat()">Очистити чат</button>
+        <div class="header-actions">
+            <button class="btn-reset" onclick="toggleSettings()">⚙ Параметри</button>
+            <button class="btn-reset" onclick="resetChat()">Очистити чат</button>
+        </div>
     </header>
+
+    <section id="settings" class="settings hidden">
+        <label class="setting">
+            <input type="checkbox" id="opt-fetch" checked>
+            <span>Оновлювати дані з OLX перед пошуком</span>
+        </label>
+        <label class="setting">
+            <span>Прийнятна оцінка (0-100)</span>
+            <input type="number" id="opt-min-score" min="0" max="100" value="75">
+        </label>
+        <label class="setting">
+            <span>Макс. ітерацій уточнення</span>
+            <input type="number" id="opt-max-iter" min="1" max="6" value="3">
+        </label>
+    </section>
 
     <main id="chat-container">
         <div class="message-row bot">
             <div class="avatar">🤖</div>
             <div class="bubble">
-                Привіт! Я AI-агент з підбору нерухомості. Опиши, яку квартиру ти шукаєш (місто, район, вулицю, бюджет, кількість кімнат, поверх, чи можна з тваринами), і я сам знайду та проаналізую актуальні оголошення!
+                Привіт! Опиши, яку квартиру шукаєш (місто, район, бюджет, кімнати, поверх, тварини, комісія).
+                Я розіб'ю запит на підзапити, паралельно знайду відповіді в базі оголошень, уточню пошук, якщо
+                результат слабкий, і перевірю фінальну відповідь на галюцинації окремою моделлю.
             </div>
         </div>
     </main>
@@ -35,8 +55,8 @@
         <div class="chip" onclick="useChip('Знайди квартиру у Львові в районі Сихів або Франківський до 18000 грн, де можна з котиком')">
             Львів (Сихів/Франківський) • з котиком
         </div>
-        <div class="chip" onclick="useChip('Яка з цих квартир має найкраще співвідношення ціни та площі?')">
-            Порівняти знайдені варіанти
+        <div class="chip" onclick="useChip('Яка зі збережених квартир має найкраще співвідношення ціни та площі?')">
+            Найкраща ціна за м²
         </div>
     </div>
 
