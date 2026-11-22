@@ -1,5 +1,9 @@
 from abc import ABC, abstractmethod
+from dataclasses import replace
+import hashlib
 import logging
+from pathlib import Path
+import re
 import time
 from typing import Any
 from curl_cffi import requests
@@ -7,20 +11,25 @@ from agent.models.home import Home
 
 logger = logging.getLogger(__name__)
 
+RAW_DATA_DIR = Path(__file__).resolve().parent.parent.parent.parent / "data" / "raw_html"
+
 
 class AbstractParser(ABC):
-    """Абстрактний базовий клас для двоступеневого парсингу нерухомості через requests.Session."""
+    """Абстрактний базовий клас для двоступеневого парсингу нерухомості зі збереженням сирих HTML на диск."""
 
     base_url: str = ""
 
     def __init__(
         self, timeout: int = 15, max_pages: int = 1, max_items: int | None = None,
-        delay: float = 1.0, headers: dict[str, str] | None = None, session: requests.Session | None = None,
+        delay: float = 1.0, headers: dict[str, str] | None = None,
+        session: requests.Session | None = None, raw_dir: Path | None = None,
     ) -> None:
         self.timeout = timeout
         self.max_pages = max_pages
         self.max_items = max_items
         self.delay = delay
+        self.raw_dir = raw_dir or RAW_DATA_DIR
+        self.raw_dir.mkdir(parents=True, exist_ok=True)
 
         default_headers = {
             "User-Agent": (
@@ -39,8 +48,10 @@ class AbstractParser(ABC):
 
         self.session = session or requests.Session(impersonate="chrome")
         self.session.headers.update(default_headers)
-        logger.info("[%s.__init__ | Крок 1] HTTP-сесію ініціалізовано (max_pages=%s, max_items=%s)",
-                    self.__class__.__name__, max_pages, max_items)
+        logger.info(
+            "[%s.__init__ | Крок 1] HTTP-сесію ініціалізовано (max_pages=%s, max_items=%s, raw_dir=%s)",
+            self.__class__.__name__, max_pages, max_items, self.raw_dir,
+        )
 
     def _fetch_page(self, url: str, referer: str | None = None) -> str:
         """Завантажує HTML-код сторінки через сесію зі збереженням cookies та Referer."""
@@ -48,9 +59,29 @@ class AbstractParser(ABC):
         req_headers = {"Referer": referer} if referer else {}
         response = self.session.get(url, headers=req_headers, timeout=self.timeout)
         response.raise_for_status()
-        logger.info("[%s._fetch_page | Крок 2] Отримано відповідь (статус=%d, розмір=%d байт)",
-                    self.__class__.__name__, response.status_code, len(response.text))
+        logger.info(
+            "[%s._fetch_page | Крок 2] Отримано відповідь (статус=%d, розмір=%d байт)",
+            self.__class__.__name__, response.status_code, len(response.text),
+        )
         return response.text
+
+    def _save_raw_html_to_disk(self, url: str, html_content: str) -> str:
+        """Зберігає оригінальний завантажений HTML-файл оголошення на диск."""
+        slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", url.rstrip("/").split("/")[-1].replace(".html", ""))
+        url_hash = hashlib.md5(url.encode("utf-8")).hexdigest()[:8]
+        filename = f"{slug}_{url_hash}.html" if slug else f"ad_{url_hash}.html"
+        file_path = self.raw_dir / filename
+        file_path.write_text(html_content, encoding="utf-8")
+        logger.info("[%s._save_raw_html_to_disk | Крок 1] Оригінальний файл збережено на диск: %s", self.__class__.__name__, file_path)
+        return str(file_path)
+
+    def read_and_parse_from_disk(self, file_path: str | Path, url: str = "") -> Home:
+        """Читає збережений на диску оригінальний HTML-файл та витягує з нього структурований об'єкт і текст."""
+        path_obj = Path(file_path)
+        logger.info("[%s.read_and_parse_from_disk | Крок 1] Читання вмісту файлу з диска: %s", self.__class__.__name__, path_obj)
+        detail_html = path_obj.read_text(encoding="utf-8")
+        home = self._parse_home_detail(detail_html, url)
+        return replace(home, raw_file_path=str(path_obj))
 
     @abstractmethod
     def _build_search_url(self, city: str, price_from: int, price_to: int, page: int = 1, **filters: Any) -> str:
@@ -68,10 +99,12 @@ class AbstractParser(ABC):
         pass
 
     def get(self, city: str, price_from: int = 0, price_to: int = 100000, **filters: Any) -> list[Home]:
-        """Отримує список квартир з урахуванням додаткових фільтрів, заходить на кожну та збирає повну інформацію."""
+        """Отримує список квартир, зберігає оригінальні HTML на диск, читає їх та витягує повну інформацію."""
         cls_name = self.__class__.__name__
-        logger.info("[%s.get | Крок 1] Старт парсингу (місто=%s, ціна=%d..%d, фільтри=%s)",
-                    cls_name, city, price_from, price_to, filters)
+        logger.info(
+            "[%s.get | Крок 1] Старт парсингу (місто=%s, ціна=%d..%d, фільтри=%s)",
+            cls_name, city, price_from, price_to, filters,
+        )
         homes: list[Home] = []
         visited_urls: set[str] = set()
 
@@ -88,8 +121,10 @@ class AbstractParser(ABC):
             search_url = self._build_search_url(city, price_from, price_to, page=page, **filters)
             search_html = self._fetch_page(search_url, referer=self.base_url or None)
             listing_urls = self._parse_listing_urls(search_html)
-            logger.info("[%s.get | Крок 4] Знайдено %d посилань на оголошення на сторінці №%d",
-                        cls_name, len(listing_urls), page)
+            logger.info(
+                "[%s.get | Крок 4] Знайдено %d посилань на оголошення на сторінці №%d",
+                cls_name, len(listing_urls), page,
+            )
 
             if not listing_urls:
                 break
@@ -102,13 +137,18 @@ class AbstractParser(ABC):
                 try:
                     if self.delay > 0:
                         time.sleep(self.delay)
-                    logger.info("[%s.get | Крок 5.%d] Парсинг деталей оголошення (%d/%s): %s", 
-                                cls_name, idx, len(homes) + 1, self.max_items or "∞", url)
+                    logger.info(
+                        "[%s.get | Крок 5.%d] Завантаження та збереження оголошення (%d/%s): %s",
+                        cls_name, idx, len(homes) + 1, self.max_items or "∞", url,
+                    )
                     detail_html = self._fetch_page(url, referer=search_url)
-                    home = self._parse_home_detail(detail_html, url)
+                    saved_path = self._save_raw_html_to_disk(url, detail_html)
+                    home = self.read_and_parse_from_disk(saved_path, url)
                     homes.append(home)
-                    logger.info("[%s.get | Крок 6.%d] Зібрано оголошення: '%s' (%s %s, %s м², %s кімн.)",
-                                cls_name, idx, home.name, home.price, home.currency, home.area, home.rooms)
+                    logger.info(
+                        "[%s.get | Крок 6.%d] Зібрано оголошення: '%s' (%s %s, %s м², %s кімн.)",
+                        cls_name, idx, home.name, home.price, home.currency, home.area, home.rooms,
+                    )
 
                     if self.max_items and len(homes) >= self.max_items:
                         logger.info("[%s.get | Завершено] Досягнуто ліміту max_items=%d", cls_name, self.max_items)

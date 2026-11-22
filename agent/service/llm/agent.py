@@ -1,4 +1,6 @@
+import json
 import logging
+import os
 from typing import Any
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_ollama import ChatOllama
@@ -14,13 +16,13 @@ class OllamaService:
     """Сервіс для взаємодії з локальною моделлю Ollama через LangChain з підтримкою інструментів (Tools)."""
 
     def __init__(
-        self, model: str = "qwen2.5:14b", base_url: str = "http://localhost:11434",
+        self, model: str | None = None, base_url: str | None = None,
         temperature: float = 0.2, system_prompt: str = REAL_ESTATE_AGENT_SYSTEM_PROMPT,
         tools: list[Any] | None = None,
     ) -> None:
-        logger.info("[OllamaService.__init__ | Крок 1] Ініціалізація параметрів моделі (%s, url=%s)", model, base_url)
-        self.model = model
-        self.base_url = base_url
+        self.model = model or os.getenv("OLLAMA_MODEL", "qwen2.5:14b")
+        self.base_url = base_url or os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+        logger.info("[OllamaService.__init__ | Крок 1] Ініціалізація параметрів моделі (%s, url=%s)", self.model, self.base_url)
         self.temperature = temperature
         self.system_prompt = system_prompt
 
@@ -64,6 +66,8 @@ class OllamaService:
 
         if use_history and system_prompt is None:
             logger.info("[OllamaService._prepare_messages | Крок 2] Додавання HumanMessage до історії діалогу")
+            if self.history and isinstance(self.history[0], SystemMessage):
+                self.history[0] = SystemMessage(content=self.system_prompt)
             self.history.append(human_msg)
             return self.history
 
@@ -127,6 +131,48 @@ class OllamaService:
         logger.info("[OllamaService._execute_tool_calls | Завершено] Фінальну відповідь після тулзів отримано")
         return response
 
+    @staticmethod
+    def _ensure_media_links(answer: str, messages: list[BaseMessage], start_idx: int) -> str:
+        """Якщо модель опустила фото або посилання на OLX у тексті, додає блок із фото та посиланнями з ToolMessage."""
+        has_photo = "![" in answer or "olxcdn.com" in answer
+        has_link = "olx.ua/d/" in answer or "obyavlenie" in answer
+        if has_photo and has_link:
+            return answer
+
+        new_tool_messages = [m for m in messages[start_idx:] if isinstance(m, ToolMessage)]
+        if not new_tool_messages:
+            return answer
+
+        cards: list[str] = []
+        for tm in new_tool_messages:
+            raw = str(tm.content).split("\n\nВАЖЛИВА ІНСТРУКЦІЯ")[0].strip()
+            try:
+                items = json.loads(raw)
+                if not isinstance(items, list):
+                    continue
+                for item in items:
+                    name = item.get("name", "Квартира")
+                    price = item.get("price", "")
+                    currency = item.get("currency", "UAH")
+                    url = item.get("url", "")
+                    photo = item.get("photo_ulr", "")
+                    if not url and not photo:
+                        continue
+                    card_lines = [f"### 🏠 {name} ({price} {currency})"]
+                    if photo and photo not in answer:
+                        card_lines.append(f"![Фото квартири]({photo})")
+                    if url and url not in answer:
+                        card_lines.append(f"🔗 [Переглянути оголошення на OLX]({url})")
+                    cards.append("\n\n".join(card_lines))
+            except Exception:
+                continue
+
+        if not cards:
+            return answer
+
+        logger.info("[OllamaService._ensure_media_links] Додано блок із фото та прямими посиланнями на OLX (%d шт.)", len(cards))
+        return answer + "\n\n---\n### 📸 Фото та посилання на знайдені оголошення:\n\n" + "\n\n".join(cards)
+
     def ask(
         self, query: str, context: str | list[Any] | dict[str, Any] = "",
         system_prompt: str | None = None, use_history: bool = True,
@@ -134,6 +180,7 @@ class OllamaService:
         """Відправляє запит до моделі, автоматично викликає інструменти парсингу за потреби та повертає відповідь."""
         logger.info("[OllamaService.ask | Крок 1] Початок обробки запиту: '%s'", query)
         messages = self._prepare_messages(query=query, context=context, system_prompt=system_prompt, use_history=use_history)
+        start_idx = len(messages)
 
         logger.info("[OllamaService.ask | Крок 2] Первинний виклик self.llm.invoke(messages)...")
         response = self.llm.invoke(messages)
@@ -142,5 +189,6 @@ class OllamaService:
         logger.info("[OllamaService.ask | Крок 3] Перевірка та виконання tool_calls")
         response = self._execute_tool_calls(response, messages)
 
-        logger.info("[OllamaService.ask | Крок 4] Готово! Повернення відповіді (%d символів)", len(str(response.content)))
-        return str(response.content)
+        final_answer = self._ensure_media_links(str(response.content), messages, start_idx)
+        logger.info("[OllamaService.ask | Крок 4] Готово! Повернення відповіді (%d символів)", len(final_answer))
+        return final_answer
