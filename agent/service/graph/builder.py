@@ -1,7 +1,10 @@
 """
 LangGraph-граф агента нерухомості (Завдання 2).
 
-    START -> fetch_data -> decompose -> [підграф refine] -> final_answer -> END
+    START -> decompose -> fetch_data -> [підграф refine] -> final_answer -> END
+
+decompose — перший крок: модель розбиває запит на простіші підзапити.
+fetch_data — допоміжний крок: за потреби довантажує свіжі оголошення з OLX у MongoDB (Завдання 1).
 
 Підграф refine (уточнення запиту):
 
@@ -80,7 +83,7 @@ class RealEstateGraph:
     # ------------------------------------------------------------------ вузли основного графа
 
     def fetch_data(self, state: GraphState) -> dict[str, Any]:
-        """Крок 0: за потреби оновлює базу свіжими оголошеннями з OLX (Завдання 1 — завантаження за вимогою)."""
+        """Крок 2: за потреби оновлює базу свіжими оголошеннями з OLX перед RAG-пошуком (Завдання 1)."""
         if not state.get("fetch_fresh", True):
             return {"fetch_report": "Оновлення даних пропущено."}
         try:
@@ -129,13 +132,7 @@ class RealEstateGraph:
 
     def final_answer(self, state: GraphState) -> dict[str, Any]:
         """Фінальний вузол: окремий виклик моделі з усім контекстом формує відповідь з відповідей на підзапити."""
-        sources = self._collect_sources(state.get("sub_results", []))
-        user_msg = (
-            f"Запит користувача:\n{state['user_query']}\n\n"
-            f"Відповіді на підзапити:\n{_format_results(state.get('sub_results', []))}\n\n"
-            f"Оголошення-джерела (name, price, url, photo_url):\n{json.dumps(sources, ensure_ascii=False, indent=1)}\n\n"
-            f"Оцінка повноти: {state.get('score', 0)}/100. {state.get('score_reasoning', '')}"
-        )
+        user_msg = self._full_context(state)
         response = self.llm.invoke(_messages(prompts.FINAL_ANSWER_PROMPT, user_msg))
         return {"final_answer": str(response.content)}
 
@@ -235,13 +232,35 @@ class RealEstateGraph:
 
     @staticmethod
     def _collect_sources(results: list[SubResult]) -> list[dict[str, Any]]:
+        """Унікальні оголошення-джерела з усіх RAG-ланцюжків (разом з повним текстом)."""
         seen: dict[str, dict[str, Any]] = {}
         for res in results:
             for s in res.get("sources", []):
                 key = s.get("document_id") or s.get("url")
                 if key and key not in seen:
-                    seen[key] = {k: s.get(k) for k in ("document_id", "name", "price", "url", "photo_url")}
+                    seen[key] = {k: s.get(k) for k in ("document_id", "name", "price", "url", "photo_url", "text")}
         return list(seen.values())
+
+    def _full_context(self, state: GraphState) -> str:
+        """Увесь контекст (стан) графа у текстовому вигляді для фінального вузла."""
+        sources = self._collect_sources(state.get("sub_results", []))
+        docs = "\n\n---\n".join(
+            f"[document_id={s['document_id']}] {s.get('name')} • {s.get('price')} грн\n"
+            f"url: {s.get('url')}\nphoto_url: {s.get('photo_url')}\n{s.get('text', '')}"
+            for s in sources
+        ) or "(у базі не знайдено оголошень)"
+        history = "\n".join(
+            f"- ітерація {h['iteration']}: {h['score']}/100 — {h.get('reasoning', '')}"
+            for h in state.get("score_history", [])
+        )
+        return (
+            f"Запит користувача:\n{state['user_query']}\n\n"
+            f"Підзапити після декомпозиції:\n" + "\n".join(f"- {q}" for q in state.get("sub_queries", [])) + "\n\n"
+            f"Оновлення даних: {state.get('fetch_report', '')}\n\n"
+            f"Історія оцінок повноти:\n{history}\n\n"
+            f"Відповіді на підзапити (включно з уточнюючими):\n{_format_results(state.get('sub_results', []))}\n\n"
+            f"Повні тексти знайдених оголошень:\n{docs}"
+        )
 
     def _build_refine_subgraph(self):
         sub = StateGraph(GraphState)
@@ -260,9 +279,9 @@ class RealEstateGraph:
         graph.add_node("decompose", self.decompose)
         graph.add_node("refine", self._build_refine_subgraph())
         graph.add_node("final_answer", self.final_answer)
-        graph.add_edge(START, "fetch_data")
-        graph.add_edge("fetch_data", "decompose")
-        graph.add_edge("decompose", "refine")
+        graph.add_edge(START, "decompose")
+        graph.add_edge("decompose", "fetch_data")
+        graph.add_edge("fetch_data", "refine")
         graph.add_edge("refine", "final_answer")
         graph.add_edge("final_answer", END)
         return graph.compile()
