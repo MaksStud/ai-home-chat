@@ -59,6 +59,8 @@ services:
       - MONGO_URI=mongodb://mongodb:27017/?directConnection=true
       - OLLAMA_BASE_URL=http://ollama:11434
       - OLLAMA_MODEL=qwen2.5:14b
+      - GRAPH_MIN_SCORE=75
+      - GRAPH_MAX_ITERATIONS=3
     volumes:
       - ./data:/app/data
     depends_on:
