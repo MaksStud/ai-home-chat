@@ -70,4 +70,6 @@ services:
 
 volumes:
   mongodb_data:
+  # Іменований том "ollama" — щоб повторно використовувати вже завантажені моделі
   ollama_data:
+    name: ollama
