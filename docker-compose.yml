@@ -67,6 +67,8 @@ services:
       - GRAPH_MIN_SCORE=75
       - GRAPH_MAX_ITERATIONS=3
       - OLLAMA_JUDGE_MODEL=llama3.1:8b
+      # Контекст моделі: повні тексти оголошень у фінальному вузлі та перевірці не влазять у 4096
+      - OLLAMA_NUM_CTX=8192
       - HALLUCINATION_MAX_RETRIES=1
     volumes:
       - ./data:/app/data

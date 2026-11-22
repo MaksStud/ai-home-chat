@@ -1,4 +1,6 @@
+import logging
 from pathlib import Path
+import time
 from fastapi import APIRouter
 from fastapi.responses import FileResponse
 
@@ -10,6 +12,7 @@ from backend.schemas import (
     VectorSearchRequest, VectorSearchResponse,
 )
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 agent = OllamaService()
 _graph: RealEstateGraph | None = None
@@ -64,10 +67,14 @@ def reset_chat() -> StatusResponse:
 @router.post("/graph/ask", response_model=GraphAskResponse)
 def graph_ask(payload: GraphAskRequest) -> GraphAskResponse:
     """LangGraph: декомпозиція -> паралельний RAG з циклом уточнень -> фінальна відповідь."""
+    logger.info("[/graph/ask] Новий запит: '%s' (fetch_fresh=%s, min_score=%s, max_iterations=%s)",
+                payload.query, payload.fetch_fresh, payload.min_score, payload.max_iterations)
+    started = time.time()
     state = get_graph().run(
         query=payload.query, fetch_fresh=payload.fetch_fresh,
         min_score=payload.min_score, max_iterations=payload.max_iterations,
     )
+    logger.info("[/graph/ask] Готово за %.0f с", time.time() - started)
     return GraphAskResponse(
         answer=state.get("final_answer", ""),
         sub_queries=state.get("sub_queries", []),

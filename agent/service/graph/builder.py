@@ -19,8 +19,10 @@ fetch_data — допоміжний крок: за потреби дованта
     evaluate --(інакше)--> clarify --Send x M--> rag_chain  (цикл)
 """
 import json
+import functools
 import logging
 import os
+import time
 from typing import Any, Callable
 
 from langchain_core.language_models import BaseChatModel
@@ -49,6 +51,25 @@ def _default_vector_search(query: str, top_k: int) -> list[dict[str, Any]]:
 def _default_fetch(params: dict[str, Any]) -> str:
     from agent.service.llm.tools import search_apartments
     return str(search_apartments.invoke(params))
+
+
+def _short(text: Any, limit: int = 400) -> str:
+    """Скорочений однорядковий вигляд тексту для логів."""
+    s = " ".join(str(text).split())
+    return s if len(s) <= limit else s[:limit] + "…"
+
+
+def _logged(name: str, fn: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
+    """Обгортка вузла графа: логує старт, тривалість і ключі оновлення стану."""
+    @functools.wraps(fn)
+    def wrapper(state: Any) -> dict[str, Any]:
+        extra = f" '{_short(state.get('query'), 120)}'" if isinstance(state, dict) and "query" in state else ""
+        logger.info("[graph] ▶ %s%s — старт", name, extra)
+        started = time.time()
+        result = fn(state)
+        logger.info("[graph] ✔ %s%s — %.1f с, оновлено: %s", name, extra, time.time() - started, list(result))
+        return result
+    return wrapper
 
 
 def _messages(system: str, user: str) -> list:
@@ -80,12 +101,14 @@ class RealEstateGraph:
             model=os.getenv("OLLAMA_MODEL", "qwen2.5:14b"),
             base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
             temperature=0.1,
+            num_ctx=int(os.getenv("OLLAMA_NUM_CTX", "8192")),
         )
         # Окрема модель-суддя для перевірки на галюцинації (за замовчуванням — інша модель, ніж генератор)
         self.judge_llm = judge_llm or ChatOllama(
             model=os.getenv("OLLAMA_JUDGE_MODEL", "llama3.1:8b"),
             base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
             temperature=0.0,
+            num_ctx=int(os.getenv("OLLAMA_NUM_CTX", "8192")),
         )
         self.max_hallucination_retries = (
             max_hallucination_retries if max_hallucination_retries is not None
@@ -114,7 +137,7 @@ class RealEstateGraph:
         if not params or not params.city:
             return {"fetch_report": "Місто не вказано — пошук лише по збережених оголошеннях."}
         args = {k: v for k, v in params.model_dump().items() if v not in (None, False)}
-        logger.info("[graph.fetch_data] Оновлення даних з OLX: %s", args)
+        logger.info("[graph.fetch_data] Параметри з запиту → парсинг OLX: %s", args)
         try:
             raw = self.fetch(args)
             report = raw.split("\n\nВАЖЛИВА ІНСТРУКЦІЯ")[0]
@@ -126,6 +149,7 @@ class RealEstateGraph:
         except Exception as exc:
             logger.warning("[graph.fetch_data] Помилка парсингу: %s", exc)
             report = f"Помилка оновлення даних: {exc}"
+        logger.info("[graph.fetch_data] %s", report)
         return {"fetch_report": report}
 
     def decompose(self, state: GraphState) -> dict[str, Any]:
@@ -156,7 +180,9 @@ class RealEstateGraph:
         if previous_check and not previous_check.get("consistent", True):
             issues = "\n".join(f"- {i}" for i in previous_check.get("issues", [])) or "- (без деталей)"
             system += prompts.FINAL_ANSWER_FIX_SUFFIX.format(issues=issues)
+        logger.info("[graph.final_answer] Контекст для фінальної відповіді: %d символів", len(user_msg))
         response = self.llm.invoke(_messages(system, user_msg))
+        logger.info("[graph.final_answer] Відповідь: %s", _short(response.content, 600))
         return {"final_answer": str(response.content)}
 
     def hallucination_check(self, state: GraphState) -> dict[str, Any]:
@@ -186,7 +212,10 @@ class RealEstateGraph:
             logger.warning("[graph.hallucination_check] Помилка перевірки: %s", exc)
             result = {"consistent": True, "score": -1, "issues": [], "error": str(exc)}
         retries = state.get("hallucination_retries", 0)
-        logger.info("[graph.hallucination_check] consistent=%s score=%s", result.get("consistent"), result.get("score"))
+        logger.info(
+            "[graph.hallucination_check] consistent=%s, обґрунтованість=%s, проблеми: %s",
+            result.get("consistent"), result.get("score"), result.get("issues"),
+        )
         return {
             "hallucination_check": result,
             "hallucination_retries": retries + (0 if result.get("consistent") else 1),
@@ -224,7 +253,11 @@ class RealEstateGraph:
             }
             for d, m in docs.items()
         ]
-        logger.info("[graph.rag_chain] '%s' -> %d джерел", query, len(sources))
+        logger.info(
+            "[graph.rag_chain] '%s' → знайдено %d оголошень: %s", _short(query, 120), len(sources),
+            [f"{s.get('name')} ({s.get('price')} грн, score={s.get('score')})" for s in sources],
+        )
+        logger.info("[graph.rag_chain] Відповідь LLM на '%s': %s", _short(query, 120), _short(response.content))
         result: SubResult = {"query": query, "iteration": task["iteration"], "answer": str(response.content), "sources": sources}
         return {"sub_results": [result]}
 
@@ -240,7 +273,10 @@ class RealEstateGraph:
         except Exception as exc:
             logger.warning("[graph.evaluate] Помилка оцінювання: %s", exc)
             score, reasoning, missing = 0, f"Помилка оцінювання: {exc}", []
-        logger.info("[graph.evaluate] Ітерація %s: оцінка %d", state.get("iteration"), score)
+        logger.info(
+            "[graph.evaluate] Ітерація %s: оцінка %d/100 (поріг %s). Обґрунтування: %s. Не розкрито: %s",
+            state.get("iteration"), score, state.get("min_score"), _short(reasoning), missing,
+        )
         return {
             "score": score,
             "score_reasoning": reasoning,
@@ -280,9 +316,12 @@ class RealEstateGraph:
     @staticmethod
     def route_after_evaluate(state: GraphState) -> str:
         if state.get("score", 0) >= state.get("min_score", 75):
+            logger.info("[graph.route] Оцінка прийнятна → вихід з підграфа")
             return "done"
         if state.get("iteration", 1) >= state.get("max_iterations", 3):
+            logger.info("[graph.route] Досягнуто max_iterations=%s → вихід з підграфа", state.get("max_iterations"))
             return "done"
+        logger.info("[graph.route] Оцінка нижча за поріг → генерація уточнюючих запитів")
         return "clarify"
 
     def route_after_check(self, state: GraphState) -> str:
@@ -329,9 +368,9 @@ class RealEstateGraph:
 
     def _build_refine_subgraph(self):
         sub = StateGraph(GraphState)
-        sub.add_node("rag_chain", self.rag_chain)
-        sub.add_node("evaluate", self.evaluate)
-        sub.add_node("clarify", self.clarify)
+        sub.add_node("rag_chain", _logged("rag_chain", self.rag_chain))
+        sub.add_node("evaluate", _logged("evaluate", self.evaluate))
+        sub.add_node("clarify", _logged("clarify", self.clarify))
         sub.add_conditional_edges(START, self.dispatch, ["rag_chain"])
         sub.add_edge("rag_chain", "evaluate")
         sub.add_conditional_edges("evaluate", self.route_after_evaluate, {"clarify": "clarify", "done": END})
@@ -340,11 +379,11 @@ class RealEstateGraph:
 
     def _build(self):
         graph = StateGraph(GraphState)
-        graph.add_node("fetch_data", self.fetch_data)
-        graph.add_node("decompose", self.decompose)
+        graph.add_node("fetch_data", _logged("fetch_data", self.fetch_data))
+        graph.add_node("decompose", _logged("decompose", self.decompose))
         graph.add_node("refine", self._build_refine_subgraph())
-        graph.add_node("final_answer", self.final_answer)
-        graph.add_node("hallucination_check", self.hallucination_check)
+        graph.add_node("final_answer", _logged("final_answer", self.final_answer))
+        graph.add_node("hallucination_check", _logged("hallucination_check", self.hallucination_check))
         graph.add_edge(START, "decompose")
         graph.add_edge("decompose", "fetch_data")
         graph.add_edge("fetch_data", "refine")
