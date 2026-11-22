@@ -1,0 +1,279 @@
+"""
+LangGraph-граф агента нерухомості (Завдання 2).
+
+    START -> fetch_data -> decompose -> [підграф refine] -> final_answer -> END
+
+Підграф refine (уточнення запиту):
+
+    START --Send x N--> rag_chain (паралельно, по одному на підзапит) -> evaluate
+    evaluate --(score >= min_score або iteration >= max_iterations)--> END
+    evaluate --(інакше)--> clarify --Send x M--> rag_chain  (цикл)
+"""
+import json
+import logging
+import os
+from typing import Any, Callable
+
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_ollama import ChatOllama
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Send
+
+from agent.service.graph import prompts
+from agent.service.graph.schemas import Clarification, Decomposition, Evaluation, SearchParams
+from agent.service.graph.state import GraphState, RagTask, SubResult
+
+logger = logging.getLogger(__name__)
+
+VectorSearchFn = Callable[[str, int], list[dict[str, Any]]]
+FetchFn = Callable[[dict[str, Any]], str]
+
+MAX_DOC_CHARS = 1500
+
+
+def _default_vector_search(query: str, top_k: int) -> list[dict[str, Any]]:
+    from agent.service.llm.tools import get_vector_store
+    return get_vector_store().search_by_text(query_text=query, top_k=top_k)
+
+
+def _default_fetch(params: dict[str, Any]) -> str:
+    from agent.service.llm.tools import search_apartments
+    return str(search_apartments.invoke(params))
+
+
+def _messages(system: str, user: str) -> list:
+    return [SystemMessage(content=system), HumanMessage(content=user)]
+
+
+def _format_results(results: list[SubResult]) -> str:
+    blocks = []
+    for idx, res in enumerate(results, start=1):
+        blocks.append(f"### Підзапит {idx} (ітерація {res['iteration']}): {res['query']}\n{res['answer']}")
+    return "\n\n".join(blocks) or "Відповідей ще немає."
+
+
+class RealEstateGraph:
+    """Будує та запускає LangGraph-граф: декомпозиція -> підграф уточнення з паралельним RAG -> фінальна відповідь."""
+
+    def __init__(
+        self,
+        llm: BaseChatModel | None = None,
+        vector_search: VectorSearchFn | None = None,
+        fetch: FetchFn | None = None,
+        top_k: int = 5,
+        min_score: int | None = None,
+        max_iterations: int | None = None,
+    ) -> None:
+        self.llm = llm or ChatOllama(
+            model=os.getenv("OLLAMA_MODEL", "qwen2.5:14b"),
+            base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
+            temperature=0.1,
+        )
+        self.vector_search = vector_search or _default_vector_search
+        self.fetch = fetch or _default_fetch
+        self.top_k = top_k
+        self.min_score = min_score if min_score is not None else int(os.getenv("GRAPH_MIN_SCORE", "75"))
+        self.max_iterations = max_iterations if max_iterations is not None else int(os.getenv("GRAPH_MAX_ITERATIONS", "3"))
+        self.graph = self._build()
+
+    # ------------------------------------------------------------------ вузли основного графа
+
+    def fetch_data(self, state: GraphState) -> dict[str, Any]:
+        """Крок 0: за потреби оновлює базу свіжими оголошеннями з OLX (Завдання 1 — завантаження за вимогою)."""
+        if not state.get("fetch_fresh", True):
+            return {"fetch_report": "Оновлення даних пропущено."}
+        try:
+            params = self.llm.with_structured_output(SearchParams).invoke(
+                _messages(prompts.EXTRACT_PARAMS_PROMPT, state["user_query"])
+            )
+        except Exception as exc:
+            logger.warning("[graph.fetch_data] Не вдалося витягнути параметри: %s", exc)
+            return {"fetch_report": f"Не вдалося витягнути параметри пошуку: {exc}"}
+        if not params or not params.city:
+            return {"fetch_report": "Місто не вказано — пошук лише по збережених оголошеннях."}
+        args = {k: v for k, v in params.model_dump().items() if v not in (None, False)}
+        logger.info("[graph.fetch_data] Оновлення даних з OLX: %s", args)
+        try:
+            raw = self.fetch(args)
+            report = raw.split("\n\nВАЖЛИВА ІНСТРУКЦІЯ")[0]
+            try:
+                count = len(json.loads(report))
+                report = f"Завантажено та проіндексовано {count} оголошень ({args})."
+            except ValueError:
+                pass
+        except Exception as exc:
+            logger.warning("[graph.fetch_data] Помилка парсингу: %s", exc)
+            report = f"Помилка оновлення даних: {exc}"
+        return {"fetch_report": report}
+
+    def decompose(self, state: GraphState) -> dict[str, Any]:
+        """Крок 1: декомпозиція запиту користувача на кілька простіших підзапитів."""
+        try:
+            result = self.llm.with_structured_output(Decomposition).invoke(
+                _messages(prompts.DECOMPOSE_PROMPT, state["user_query"])
+            )
+            sub_queries = [q.strip() for q in (result.sub_queries if result else []) if q and q.strip()]
+        except Exception as exc:
+            logger.warning("[graph.decompose] Помилка декомпозиції: %s", exc)
+            sub_queries = []
+        sub_queries = sub_queries[:5] or [state["user_query"]]
+        logger.info("[graph.decompose] Підзапити: %s", sub_queries)
+        return {
+            "sub_queries": sub_queries,
+            "pending_queries": sub_queries,
+            "iteration": 1,
+            "min_score": self.min_score if state.get("min_score") is None else state["min_score"],
+            "max_iterations": self.max_iterations if state.get("max_iterations") is None else state["max_iterations"],
+        }
+
+    def final_answer(self, state: GraphState) -> dict[str, Any]:
+        """Фінальний вузол: окремий виклик моделі з усім контекстом формує відповідь з відповідей на підзапити."""
+        sources = self._collect_sources(state.get("sub_results", []))
+        user_msg = (
+            f"Запит користувача:\n{state['user_query']}\n\n"
+            f"Відповіді на підзапити:\n{_format_results(state.get('sub_results', []))}\n\n"
+            f"Оголошення-джерела (name, price, url, photo_url):\n{json.dumps(sources, ensure_ascii=False, indent=1)}\n\n"
+            f"Оцінка повноти: {state.get('score', 0)}/100. {state.get('score_reasoning', '')}"
+        )
+        response = self.llm.invoke(_messages(prompts.FINAL_ANSWER_PROMPT, user_msg))
+        return {"final_answer": str(response.content)}
+
+    # ------------------------------------------------------------------ вузли підграфа уточнення
+
+    def rag_chain(self, task: RagTask) -> dict[str, Any]:
+        """RAG-ланцюжок для одного підзапиту: векторний пошук у MongoDB + запит до LLM."""
+        query = task["query"]
+        try:
+            matches = self.vector_search(query, self.top_k)
+        except Exception as exc:
+            logger.warning("[graph.rag_chain] Помилка векторного пошуку: %s", exc)
+            matches = []
+
+        docs: dict[str, dict[str, Any]] = {}
+        for m in matches:
+            doc_id = m.get("document_id", "")
+            if doc_id not in docs:
+                docs[doc_id] = m
+        context = "\n\n---\n".join(
+            f"[document_id={d}, score={m.get('score')}]\nurl: {m.get('url', '')}\nphoto_url: {m.get('photo_ulr', '')}\n"
+            f"{(m.get('document_full_text') or m.get('chunk_text', ''))[:MAX_DOC_CHARS]}"
+            for d, m in docs.items()
+        ) or "У базі не знайдено релевантних оголошень."
+
+        response = self.llm.invoke(_messages(prompts.RAG_ANSWER_PROMPT, f"Контекст:\n{context}\n\nПідзапит: {query}"))
+        sources = [
+            {
+                "document_id": d, "chunk_id": m.get("chunk_id"), "name": m.get("name"), "price": m.get("price"),
+                "url": m.get("url"), "photo_url": m.get("photo_ulr"), "score": m.get("score"),
+                "text": (m.get("document_full_text") or m.get("chunk_text", ""))[:MAX_DOC_CHARS],
+            }
+            for d, m in docs.items()
+        ]
+        logger.info("[graph.rag_chain] '%s' -> %d джерел", query, len(sources))
+        result: SubResult = {"query": query, "iteration": task["iteration"], "answer": str(response.content), "sources": sources}
+        return {"sub_results": [result]}
+
+    def evaluate(self, state: GraphState) -> dict[str, Any]:
+        """Збирає всі результати підзапитів і оцінює відповідь у шкалі 0-100."""
+        user_msg = (
+            f"Початковий запит:\n{state['user_query']}\n\n"
+            f"Підзапити та відповіді:\n{_format_results(state.get('sub_results', []))}"
+        )
+        try:
+            ev = self.llm.with_structured_output(Evaluation).invoke(_messages(prompts.EVALUATE_PROMPT, user_msg))
+            score, reasoning, missing = int(ev.score), ev.reasoning, list(ev.missing_aspects)
+        except Exception as exc:
+            logger.warning("[graph.evaluate] Помилка оцінювання: %s", exc)
+            score, reasoning, missing = 0, f"Помилка оцінювання: {exc}", []
+        logger.info("[graph.evaluate] Ітерація %s: оцінка %d", state.get("iteration"), score)
+        return {
+            "score": score,
+            "score_reasoning": reasoning,
+            "missing_aspects": missing,
+            "score_history": [{"iteration": state.get("iteration", 1), "score": score, "reasoning": reasoning}],
+        }
+
+    def clarify(self, state: GraphState) -> dict[str, Any]:
+        """Генерує уточнюючі запити, які циклічно повертаються на вхід паралельних RAG-ланцюжків."""
+        asked = [r["query"] for r in state.get("sub_results", [])]
+        user_msg = (
+            f"Початковий запит:\n{state['user_query']}\n\n"
+            f"Вже виконані підзапити:\n" + "\n".join(f"- {q}" for q in asked) + "\n\n"
+            f"Нерозкриті аспекти:\n" + "\n".join(f"- {a}" for a in state.get("missing_aspects", [])) + "\n\n"
+            f"Обґрунтування оцінки: {state.get('score_reasoning', '')}"
+        )
+        try:
+            result = self.llm.with_structured_output(Clarification).invoke(_messages(prompts.CLARIFY_PROMPT, user_msg))
+            queries = [q.strip() for q in (result.queries if result else []) if q and q.strip()]
+        except Exception as exc:
+            logger.warning("[graph.clarify] Помилка генерації уточнень: %s", exc)
+            queries = []
+        queries = queries[:3] or list(state.get("missing_aspects", []))[:3] or [state["user_query"]]
+        logger.info("[graph.clarify] Уточнюючі запити: %s", queries)
+        return {"pending_queries": queries, "iteration": state.get("iteration", 1) + 1}
+
+    # ------------------------------------------------------------------ маршрутизація
+
+    @staticmethod
+    def dispatch(state: GraphState) -> list[Send]:
+        """Паралельний запуск RAG-ланцюжка для кожного запиту з pending_queries."""
+        return [
+            Send("rag_chain", {"query": q, "iteration": state.get("iteration", 1)})
+            for q in state.get("pending_queries", [])
+        ]
+
+    @staticmethod
+    def route_after_evaluate(state: GraphState) -> str:
+        if state.get("score", 0) >= state.get("min_score", 75):
+            return "done"
+        if state.get("iteration", 1) >= state.get("max_iterations", 3):
+            return "done"
+        return "clarify"
+
+    # ------------------------------------------------------------------ побудова
+
+    @staticmethod
+    def _collect_sources(results: list[SubResult]) -> list[dict[str, Any]]:
+        seen: dict[str, dict[str, Any]] = {}
+        for res in results:
+            for s in res.get("sources", []):
+                key = s.get("document_id") or s.get("url")
+                if key and key not in seen:
+                    seen[key] = {k: s.get(k) for k in ("document_id", "name", "price", "url", "photo_url")}
+        return list(seen.values())
+
+    def _build_refine_subgraph(self):
+        sub = StateGraph(GraphState)
+        sub.add_node("rag_chain", self.rag_chain)
+        sub.add_node("evaluate", self.evaluate)
+        sub.add_node("clarify", self.clarify)
+        sub.add_conditional_edges(START, self.dispatch, ["rag_chain"])
+        sub.add_edge("rag_chain", "evaluate")
+        sub.add_conditional_edges("evaluate", self.route_after_evaluate, {"clarify": "clarify", "done": END})
+        sub.add_conditional_edges("clarify", self.dispatch, ["rag_chain"])
+        return sub.compile()
+
+    def _build(self):
+        graph = StateGraph(GraphState)
+        graph.add_node("fetch_data", self.fetch_data)
+        graph.add_node("decompose", self.decompose)
+        graph.add_node("refine", self._build_refine_subgraph())
+        graph.add_node("final_answer", self.final_answer)
+        graph.add_edge(START, "fetch_data")
+        graph.add_edge("fetch_data", "decompose")
+        graph.add_edge("decompose", "refine")
+        graph.add_edge("refine", "final_answer")
+        graph.add_edge("final_answer", END)
+        return graph.compile()
+
+    def run(
+        self, query: str, fetch_fresh: bool = True,
+        min_score: int | None = None, max_iterations: int | None = None,
+    ) -> GraphState:
+        initial: GraphState = {"user_query": query, "fetch_fresh": fetch_fresh, "sub_results": [], "score_history": []}
+        if min_score is not None:
+            initial["min_score"] = min_score
+        if max_iterations is not None:
+            initial["max_iterations"] = max_iterations
+        return self.graph.invoke(initial, {"recursion_limit": 100})

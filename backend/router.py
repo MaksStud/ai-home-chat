@@ -2,15 +2,24 @@ from pathlib import Path
 from fastapi import APIRouter
 from fastapi.responses import FileResponse
 
+from agent.service.graph import RealEstateGraph
 from agent.service.llm.agent import OllamaService
 from agent.service.llm.tools import get_vector_store
 from backend.schemas import (
-    AskRequest, AskResponse, StatusResponse,
+    AskRequest, AskResponse, GraphAskRequest, GraphAskResponse, StatusResponse,
     VectorSearchRequest, VectorSearchResponse,
 )
 
 router = APIRouter()
 agent = OllamaService()
+_graph: RealEstateGraph | None = None
+
+
+def get_graph() -> RealEstateGraph:
+    global _graph
+    if _graph is None:
+        _graph = RealEstateGraph()
+    return _graph
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 
@@ -50,3 +59,22 @@ def vector_search_post(payload: VectorSearchRequest) -> VectorSearchResponse:
 def reset_chat() -> StatusResponse:
     agent.reset_history()
     return StatusResponse(status="ok")
+
+
+@router.post("/graph/ask", response_model=GraphAskResponse)
+def graph_ask(payload: GraphAskRequest) -> GraphAskResponse:
+    """LangGraph: декомпозиція -> паралельний RAG з циклом уточнень -> фінальна відповідь."""
+    state = get_graph().run(
+        query=payload.query, fetch_fresh=payload.fetch_fresh,
+        min_score=payload.min_score, max_iterations=payload.max_iterations,
+    )
+    return GraphAskResponse(
+        answer=state.get("final_answer", ""),
+        sub_queries=state.get("sub_queries", []),
+        iterations=state.get("iteration", 1),
+        score=state.get("score", 0),
+        score_reasoning=state.get("score_reasoning", ""),
+        score_history=state.get("score_history", []),
+        sub_results=[dict(r) for r in state.get("sub_results", [])],
+        fetch_report=state.get("fetch_report", ""),
+    )
