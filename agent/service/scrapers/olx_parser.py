@@ -134,7 +134,16 @@ class OlxParser(AbstractParser):
         soup = BeautifulSoup(search_html, "lxml")
         urls: list[str] = []
 
-        for card in soup.select('[data-cy="l-card"]'):
+        # Якщо за фільтрами нічого немає, OLX показує другий блок з рекламними/рекомендованими оголошеннями
+        # з інших категорій (одяг, прикраси тощо). Справжні результати — лише в ПЕРШОМУ listing-grid.
+        page_text = soup.get_text(" ", strip=True)
+        if "Ми нічого не знайшли" in page_text:
+            logger.info("[OlxParser._parse_listing_urls] OLX нічого не знайшов за фільтрами — рекомендації пропущено")
+            return []
+        grids = soup.select('[data-testid="listing-grid"]')
+        scope = grids[0] if grids else soup
+
+        for card in scope.select('[data-cy="l-card"]'):
             link_tag = card.find("a", href=True)
             if not link_tag:
                 continue
