@@ -42,7 +42,7 @@ services:
       - OLLAMA_HOST=http://ollama:11434
     entrypoint: ["/bin/sh", "-c"]
     command:
-      - ollama pull qwen2.5:14b && ollama pull nomic-embed-text
+      - ollama pull qwen2.5:14b && ollama pull llama3.1:8b && ollama pull nomic-embed-text
     depends_on:
       ollama:
         condition: service_healthy
@@ -61,6 +61,8 @@ services:
       - OLLAMA_MODEL=qwen2.5:14b
       - GRAPH_MIN_SCORE=75
       - GRAPH_MAX_ITERATIONS=3
+      - OLLAMA_JUDGE_MODEL=llama3.1:8b
+      - HALLUCINATION_MAX_RETRIES=1
     volumes:
       - ./data:/app/data
     depends_on:

@@ -39,3 +39,5 @@ class GraphAskResponse(BaseModel):
     score_history: list[dict[str, Any]]
     sub_results: list[dict[str, Any]]
     fetch_report: str = ""
+    hallucination_check: dict[str, Any] = {}
+    answer_versions: list[dict[str, Any]] = []

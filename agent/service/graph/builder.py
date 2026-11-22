@@ -1,10 +1,16 @@
 """
 LangGraph-граф агента нерухомості (Завдання 2).
 
-    START -> decompose -> fetch_data -> [підграф refine] -> final_answer -> END
+    START -> decompose -> fetch_data -> [підграф refine] -> final_answer -> hallucination_check -> END
+                                                            ^                    |
+                                                            +--- (не пройшла) ---+
 
 decompose — перший крок: модель розбиває запит на простіші підзапити.
 fetch_data — допоміжний крок: за потреби довантажує свіжі оголошення з OLX у MongoDB (Завдання 1).
+
+Завдання 3: hallucination_check — окрема модель (OLLAMA_JUDGE_MODEL) отримує весь контекст і фінальну
+відповідь та перевіряє її на несуперечливість. Якщо перевірку не пройдено, відповідь перегенеровується
+(не більше HALLUCINATION_MAX_RETRIES разів) з урахуванням знайдених проблем.
 
 Підграф refine (уточнення запиту):
 
@@ -24,7 +30,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Send
 
 from agent.service.graph import prompts
-from agent.service.graph.schemas import Clarification, Decomposition, Evaluation, SearchParams
+from agent.service.graph.schemas import Clarification, Decomposition, Evaluation, HallucinationCheck, SearchParams
 from agent.service.graph.state import GraphState, RagTask, SubResult
 
 logger = logging.getLogger(__name__)
@@ -62,16 +68,28 @@ class RealEstateGraph:
     def __init__(
         self,
         llm: BaseChatModel | None = None,
+        judge_llm: BaseChatModel | None = None,
         vector_search: VectorSearchFn | None = None,
         fetch: FetchFn | None = None,
         top_k: int = 5,
         min_score: int | None = None,
         max_iterations: int | None = None,
+        max_hallucination_retries: int | None = None,
     ) -> None:
         self.llm = llm or ChatOllama(
             model=os.getenv("OLLAMA_MODEL", "qwen2.5:14b"),
             base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
             temperature=0.1,
+        )
+        # Окрема модель-суддя для перевірки на галюцинації (за замовчуванням — інша модель, ніж генератор)
+        self.judge_llm = judge_llm or ChatOllama(
+            model=os.getenv("OLLAMA_JUDGE_MODEL", "llama3.1:8b"),
+            base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
+            temperature=0.0,
+        )
+        self.max_hallucination_retries = (
+            max_hallucination_retries if max_hallucination_retries is not None
+            else int(os.getenv("HALLUCINATION_MAX_RETRIES", "1"))
         )
         self.vector_search = vector_search or _default_vector_search
         self.fetch = fetch or _default_fetch
@@ -133,8 +151,47 @@ class RealEstateGraph:
     def final_answer(self, state: GraphState) -> dict[str, Any]:
         """Фінальний вузол: окремий виклик моделі з усім контекстом формує відповідь з відповідей на підзапити."""
         user_msg = self._full_context(state)
-        response = self.llm.invoke(_messages(prompts.FINAL_ANSWER_PROMPT, user_msg))
+        system = prompts.FINAL_ANSWER_PROMPT
+        previous_check = state.get("hallucination_check") or {}
+        if previous_check and not previous_check.get("consistent", True):
+            issues = "\n".join(f"- {i}" for i in previous_check.get("issues", [])) or "- (без деталей)"
+            system += prompts.FINAL_ANSWER_FIX_SUFFIX.format(issues=issues)
+        response = self.llm.invoke(_messages(system, user_msg))
         return {"final_answer": str(response.content)}
+
+    def hallucination_check(self, state: GraphState) -> dict[str, Any]:
+        """Завдання 3: окрема модель перевіряє фінальну відповідь на галюцинації та несуперечливість контексту."""
+        context_docs: dict[str, str] = {}
+        for res in state.get("sub_results", []):
+            for s in res.get("sources", []):
+                key = s.get("document_id") or s.get("url")
+                if key and key not in context_docs:
+                    context_docs[key] = (
+                        f"[document_id={s.get('document_id')}] url: {s.get('url')} photo_url: {s.get('photo_url')}\n"
+                        f"{s.get('text', '')}"
+                    )
+        docs_text = "\n\n---\n".join(context_docs.values()) or "(порожньо)"
+        user_msg = (
+            f"Запит користувача:\n{state['user_query']}\n\n"
+            f"КОНТЕКСТ — оголошення з бази:\n{docs_text}\n\n"
+            f"КОНТЕКСТ — відповіді на підзапити:\n{_format_results(state.get('sub_results', []))}\n\n"
+            f"ФІНАЛЬНА ВІДПОВІДЬ ДЛЯ ПЕРЕВІРКИ:\n{state.get('final_answer', '')}"
+        )
+        try:
+            check = self.judge_llm.with_structured_output(HallucinationCheck).invoke(
+                _messages(prompts.HALLUCINATION_CHECK_PROMPT, user_msg)
+            )
+            result = check.model_dump()
+        except Exception as exc:
+            logger.warning("[graph.hallucination_check] Помилка перевірки: %s", exc)
+            result = {"consistent": True, "score": -1, "issues": [], "error": str(exc)}
+        retries = state.get("hallucination_retries", 0)
+        logger.info("[graph.hallucination_check] consistent=%s score=%s", result.get("consistent"), result.get("score"))
+        return {
+            "hallucination_check": result,
+            "hallucination_retries": retries + (0 if result.get("consistent") else 1),
+            "answer_versions": [{"answer": state.get("final_answer", ""), "check": result}],
+        }
 
     # ------------------------------------------------------------------ вузли підграфа уточнення
 
@@ -228,6 +285,14 @@ class RealEstateGraph:
             return "done"
         return "clarify"
 
+    def route_after_check(self, state: GraphState) -> str:
+        check = state.get("hallucination_check") or {}
+        if check.get("consistent", True):
+            return "done"
+        if state.get("hallucination_retries", 0) > self.max_hallucination_retries:
+            return "done"
+        return "regenerate"
+
     # ------------------------------------------------------------------ побудова
 
     @staticmethod
@@ -279,18 +344,24 @@ class RealEstateGraph:
         graph.add_node("decompose", self.decompose)
         graph.add_node("refine", self._build_refine_subgraph())
         graph.add_node("final_answer", self.final_answer)
+        graph.add_node("hallucination_check", self.hallucination_check)
         graph.add_edge(START, "decompose")
         graph.add_edge("decompose", "fetch_data")
         graph.add_edge("fetch_data", "refine")
         graph.add_edge("refine", "final_answer")
-        graph.add_edge("final_answer", END)
+        graph.add_edge("final_answer", "hallucination_check")
+        graph.add_conditional_edges(
+            "hallucination_check", self.route_after_check, {"regenerate": "final_answer", "done": END},
+        )
         return graph.compile()
 
     def run(
         self, query: str, fetch_fresh: bool = True,
         min_score: int | None = None, max_iterations: int | None = None,
     ) -> GraphState:
-        initial: GraphState = {"user_query": query, "fetch_fresh": fetch_fresh, "sub_results": [], "score_history": []}
+        initial: GraphState = {"user_query": query, "fetch_fresh": fetch_fresh, "sub_results": [], "score_history": [],
+            "hallucination_retries": 0, "answer_versions": [],
+        }
         if min_score is not None:
             initial["min_score"] = min_score
         if max_iterations is not None:

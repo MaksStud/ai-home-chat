@@ -34,3 +34,7 @@ class GraphState(TypedDict, total=False):
     missing_aspects: list[str]
     score_history: Annotated[list[dict[str, Any]], operator.add]
     final_answer: str
+    # Завдання 3: перевірка на галюцинації
+    hallucination_check: dict[str, Any]
+    hallucination_retries: int
+    answer_versions: Annotated[list[dict[str, Any]], operator.add]
