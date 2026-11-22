@@ -121,14 +121,22 @@ def search_apartments(
                             logger.warning("[search_apartments | MongoDB] Пропущено запис у БД: %s", db_exc)
                         results.append(_serialize_home_for_llm(home, source_name, doc_id))
 
-            if not results and any(k in base_filters or districts_to_search != [None] for k in ("street", "search_query")):
-                fallback_filters = {
-                    k: v for k, v in base_filters.items()
-                    if v and k not in ("street", "search_query")
-                }
+            # Поступове послаблення: 1) без району/вулиці/ключових слів; 2) ще й без побажань
+            # (комісія, власник, тварини, поверх) — лишаються місто, ціна, кімнати та площа.
+            soft_keys = ("street", "search_query")
+            wish_keys = ("no_commission", "only_owner", "pets_allowed", "floor_from", "floor_to", "kitchen_area_from")
+            fallback_levels = [
+                {k: v for k, v in base_filters.items() if v and k not in soft_keys},
+                {k: v for k, v in base_filters.items() if v and k not in soft_keys + wish_keys},
+            ]
+            for level, fallback_filters in enumerate(fallback_levels, start=1):
+                if results:
+                    break
+                if level > 1 and fallback_filters == fallback_levels[level - 2]:
+                    continue
                 logger.info(
-                    "[search_apartments | Крок 4.1] Вузький пошук дав 0 результатів, запуск ширшого пошуку по м. %s: %s",
-                    city, fallback_filters,
+                    "[search_apartments | Крок 4.%d] 0 результатів — ширший пошук по м. %s: %s",
+                    level, city, fallback_filters,
                 )
                 homes = parser.get(city=city, price_from=price_from, price_to=price_to, **fallback_filters)
                 for home in homes:
