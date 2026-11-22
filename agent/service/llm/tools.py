@@ -1,10 +1,13 @@
 from dataclasses import asdict
 import json
 import logging
+from typing import Any
 from langchain_core.tools import tool
 
+from agent.models.home import Home
 from agent.service.scrapers.abstract_parser import AbstractParser
 from agent.service.scrapers.olx_parser import OlxParser
+from agent.service.storage.mongo_vector_service import MongoVectorStoreService
 
 logger = logging.getLogger(__name__)
 
@@ -15,6 +18,28 @@ PARSERS_REGISTRY: dict[str, type[AbstractParser]] = {
     # "domria": DomRiaParser,
     # "lun": LunParser,
 }
+
+_vector_store: MongoVectorStoreService | None = None
+
+
+def get_vector_store() -> MongoVectorStoreService:
+    """Лінива ініціалізація сервісу MongoDB + Vector Store."""
+    global _vector_store
+    if _vector_store is None:
+        _vector_store = MongoVectorStoreService()
+    return _vector_store
+
+
+def _serialize_home_for_llm(home: Home, source_name: str, doc_id: str | None = None) -> dict[str, Any]:
+    """Готує словник квартири з готовими Markdown-полями фото та посилання для 100% відображення моделлю."""
+    item = asdict(home)
+    item.pop("raw_file_path", None)
+    item["source"] = source_name
+    if doc_id:
+        item["document_id"] = doc_id
+    item["markdown_photo"] = f"![Фото квартири]({home.photo_ulr})" if home.photo_ulr else ""
+    item["markdown_link"] = f"[Переглянути оголошення на OLX]({home.url})" if home.url else ""
+    return item
 
 
 @tool
@@ -28,7 +53,8 @@ def search_apartments(
     sources: list[str] | str | None = None, max_items: int = 5,
 ) -> str:
     """
-    Шукає оголошення оренди квартир з одного або декількох сайтів за розширеними фільтрами.
+    Шукає оголошення оренди квартир з одного або декількох сайтів за розширеними фільтрами,
+    зберігає оригінали на диск, а повні тексти та векторні фрагменти — у MongoDB.
 
     :param city: Місто пошуку українською (наприклад: 'Львів', 'Київ', 'Одеса').
     :param price_from: Мінімальна ціна оренди в грн (UAH).
@@ -55,7 +81,6 @@ def search_apartments(
     valid_sources = [s for s in selected_sources if s in PARSERS_REGISTRY] or list(PARSERS_REGISTRY.keys())
     logger.info("[search_apartments | Крок 2] Обрано парсери для запуску: %s", valid_sources)
 
-    # Якщо передано декілька районів списком, шукаємо по кожному району окремо
     districts_to_search: list[str | None] = (
         [d for d in district if d] if isinstance(district, list) and district else [district]  # type: ignore[list-item]
     )
@@ -68,8 +93,9 @@ def search_apartments(
         "no_commission": no_commission, "only_owner": only_owner, "pets_allowed": pets_allowed,
     }
 
-    results: list[dict] = []
+    results: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
+    vector_store = get_vector_store()
 
     for source_name in valid_sources:
         parser_cls = PARSERS_REGISTRY[source_name]
@@ -88,11 +114,13 @@ def search_apartments(
                 for home in homes:
                     if home.url not in seen_urls:
                         seen_urls.add(home.url)
-                        item = asdict(home)
-                        item["source"] = source_name
-                        results.append(item)
+                        doc_id = None
+                        try:
+                            doc_id = vector_store.save_home_document(home, source=source_name)
+                        except Exception as db_exc:
+                            logger.warning("[search_apartments | MongoDB] Пропущено запис у БД: %s", db_exc)
+                        results.append(_serialize_home_for_llm(home, source_name, doc_id))
 
-            # Резервний пошук без текстового фільтра району/вулиці, якщо вузький текстовий пошук дав 0 результатів
             if not results and any(k in base_filters or districts_to_search != [None] for k in ("street", "search_query")):
                 fallback_filters = {
                     k: v for k, v in base_filters.items()
@@ -106,16 +134,54 @@ def search_apartments(
                 for home in homes:
                     if home.url not in seen_urls:
                         seen_urls.add(home.url)
-                        item = asdict(home)
-                        item["source"] = source_name
-                        results.append(item)
+                        doc_id = None
+                        try:
+                            doc_id = vector_store.save_home_document(home, source=source_name)
+                        except Exception as db_exc:
+                            logger.warning("[search_apartments | MongoDB] Пропущено запис у БД: %s", db_exc)
+                        results.append(_serialize_home_for_llm(home, source_name, doc_id))
 
     if not results:
         logger.info("[search_apartments | Крок 5] За заданими фільтрами оголошень не знайдено")
         return f"За запитом (місто={city}, ціна={price_from}-{price_to}) оголошень не знайдено."
 
     logger.info("[search_apartments | Крок 5] Серіалізація %d оголошень у JSON для моделі", len(results))
-    return json.dumps(results, ensure_ascii=False, indent=2)
+    json_data = json.dumps(results, ensure_ascii=False, indent=2)
+    reminder = (
+        "\n\nВАЖЛИВА ІНСТРУКЦІЯ ДЛЯ ВІДПОВІДІ:\n"
+        "Для КОЖНОЇ квартири, яку ти описуєш у відповіді, ОБОВ'ЯЗКОВО скопіюй і встав без змін:\n"
+        "1) Поле `markdown_photo` — на початку опису квартири: ![Фото квартири](...)\n"
+        "2) Поле `markdown_link` — в кінці опису квартири: [Переглянути оголошення на OLX](...)"
+    )
+    return json_data + reminder
 
 
-AVAILABLE_TOOLS = [search_apartments]
+@tool
+def vector_search_saved_apartments(query_text: str, top_k: int = 5) -> str:
+    """
+    Виконує векторний пошук N (top_k) найближчих фрагментів оголошень у базі даних MongoDB за семантичною схожістю.
+    Повертає текстові вмісти та ID повних документів і фрагментів.
+
+    :param query_text: Текстовий опис бажаної квартири для векторного пошуку в MongoDB.
+    :param top_k: Кількість найближчих фрагментів (N), які потрібно повернути.
+    """
+    logger.info("[vector_search_saved_apartments | Крок 1] Векторний пошук у MongoDB (query='%s', top_k=%d)", query_text, top_k)
+    vector_store = get_vector_store()
+    matches = vector_store.search_by_text(query_text=query_text, top_k=top_k)
+    if not matches:
+        return "У базі даних MongoDB ще немає збережених фрагментів або нічого не знайдено."
+    for match in matches:
+        if match.get("photo_ulr"):
+            match["markdown_photo"] = f"![Фото квартири]({match['photo_ulr']})"
+        if match.get("url"):
+            match["markdown_link"] = f"[Переглянути оголошення на OLX]({match['url']})"
+    json_data = json.dumps(matches, ensure_ascii=False, indent=2)
+    reminder = (
+        "\n\nВАЖЛИВА ІНСТРУКЦІЯ ДЛЯ ВІДПОВІДІ:\n"
+        "Для КОЖНОЇ квартири ОБОВ'ЯЗКОВО виведи поле `markdown_photo` (![Фото квартири](...)) "
+        "та поле `markdown_link` ([Переглянути оголошення на OLX](...)) без змін!"
+    )
+    return json_data + reminder
+
+
+AVAILABLE_TOOLS = [search_apartments, vector_search_saved_apartments]
