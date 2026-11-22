@@ -64,9 +64,16 @@ services:
       - MONGO_URI=mongodb://mongodb:27017/?directConnection=true
       - OLLAMA_BASE_URL=http://ollama:11434
       - OLLAMA_MODEL=qwen2.5:14b
+      # Генератор графа: ollama (локально, повільно) або gemini (швидко, ключ у .env)
+      - LLM_PROVIDER=${LLM_PROVIDER:-ollama}
+      - GOOGLE_API_KEY=${GOOGLE_API_KEY:-}
+      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-3.1-flash-lite}
       - GRAPH_MIN_SCORE=75
       - GRAPH_MAX_ITERATIONS=3
+      # Суддя (перевірка на галюцинації): ollama або gemini (окрема від генератора модель)
+      - JUDGE_PROVIDER=${JUDGE_PROVIDER:-ollama}
       - OLLAMA_JUDGE_MODEL=llama3.1:8b
+      - GEMINI_JUDGE_MODEL=${GEMINI_JUDGE_MODEL:-gemini-3.5-flash-lite}
       # Контекст моделі: повні тексти оголошень у фінальному вузлі та перевірці не влазять у 4096
       - OLLAMA_NUM_CTX=8192
       - HALLUCINATION_MAX_RETRIES=1
