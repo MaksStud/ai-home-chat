@@ -8,6 +8,46 @@ services:
       - mongodb_data:/data/db
     restart: unless-stopped
 
+  # LLM та модель ембедингів піднімаються в окремому контейнері Ollama
+  ollama:
+    image: ollama/ollama:latest
+    container_name: laba1_ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    environment:
+      - OLLAMA_NUM_PARALLEL=4
+      - OLLAMA_KEEP_ALIVE=30m
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+    # Для GPU (NVIDIA Container Toolkit) розкоментуйте:
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+
+  # Одноразовий контейнер, що завантажує потрібні моделі в Ollama
+  ollama-pull:
+    image: ollama/ollama:latest
+    container_name: laba1_ollama_pull
+    environment:
+      - OLLAMA_HOST=http://ollama:11434
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - ollama pull qwen2.5:14b && ollama pull nomic-embed-text
+    depends_on:
+      ollama:
+        condition: service_healthy
+    restart: "no"
+
   app:
     build:
       context: .
@@ -17,15 +57,17 @@ services:
       - "8000:8000"
     environment:
       - MONGO_URI=mongodb://mongodb:27017/?directConnection=true
-      - OLLAMA_BASE_URL=http://host.docker.internal:11434
+      - OLLAMA_BASE_URL=http://ollama:11434
       - OLLAMA_MODEL=qwen2.5:14b
     volumes:
       - ./data:/app/data
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     depends_on:
-      - mongodb
+      mongodb:
+        condition: service_started
+      ollama-pull:
+        condition: service_completed_successfully
     restart: unless-stopped
 
 volumes:
   mongodb_data:
+  ollama_data:
