@@ -53,6 +53,16 @@ def _default_fetch(params: dict[str, Any]) -> str:
     return str(search_apartments.invoke(params))
 
 
+def _text(message: Any) -> str:
+    """Текст відповіді моделі. Gemini повертає content списком частин, Ollama — рядком."""
+    content = getattr(message, "content", message)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(p if isinstance(p, str) else str(p.get("text", "")) for p in content if isinstance(p, (str, dict)))
+    return str(content)
+
+
 def _short(text: Any, limit: int = 400) -> str:
     """Скорочений однорядковий вигляд тексту для логів."""
     s = " ".join(str(text).split())
@@ -83,6 +93,60 @@ def _format_results(results: list[SubResult]) -> str:
     return "\n\n".join(blocks) or "Відповідей ще немає."
 
 
+def _make_generator_llm() -> BaseChatModel:
+    """
+    Основна модель графа. LLM_PROVIDER=gemini — Google Gemini (швидко, потрібен GOOGLE_API_KEY),
+    інакше — локальна модель в Ollama (OLLAMA_MODEL).
+    """
+    provider = os.getenv("LLM_PROVIDER", "ollama").strip().lower()
+    if provider == "gemini":
+        if not os.getenv("GOOGLE_API_KEY"):
+            raise RuntimeError("LLM_PROVIDER=gemini, але не задано GOOGLE_API_KEY (додайте його у файл .env)")
+        from langchain_google_genai import ChatGoogleGenerativeAI
+
+        model = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
+        logger.info("[graph] Генератор: Gemini (%s)", model)
+        # max_retries — повтори з паузою при 429 (ліміти безкоштовного тарифу)
+        return ChatGoogleGenerativeAI(model=model, temperature=0.1, max_retries=6)
+
+    model = os.getenv("OLLAMA_MODEL", "qwen2.5:14b")
+    logger.info("[graph] Генератор: Ollama (%s)", model)
+    return ChatOllama(
+        model=model,
+        base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
+        temperature=0.1,
+        num_ctx=int(os.getenv("OLLAMA_NUM_CTX", "8192")),
+    )
+
+
+def _make_judge_llm() -> BaseChatModel:
+    """
+    Окрема модель-суддя для перевірки на галюцинації (Завдання 3).
+    JUDGE_PROVIDER=gemini — Gemini (GEMINI_JUDGE_MODEL, має відрізнятися від генератора GEMINI_MODEL),
+    інакше — локальна модель в Ollama (OLLAMA_JUDGE_MODEL).
+    """
+    provider = os.getenv("JUDGE_PROVIDER", "ollama").strip().lower()
+    if provider == "gemini":
+        if not os.getenv("GOOGLE_API_KEY"):
+            raise RuntimeError("JUDGE_PROVIDER=gemini, але не задано GOOGLE_API_KEY (додайте його у файл .env)")
+        from langchain_google_genai import ChatGoogleGenerativeAI
+
+        model = os.getenv("GEMINI_JUDGE_MODEL", "gemini-3.5-flash-lite")
+        if model == os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite"):
+            logger.warning("[graph] Суддя і генератор — одна й та сама модель (%s); краще обрати іншу", model)
+        logger.info("[graph] Суддя: Gemini (%s)", model)
+        return ChatGoogleGenerativeAI(model=model, temperature=0.0, max_retries=6)
+
+    model = os.getenv("OLLAMA_JUDGE_MODEL", "llama3.1:8b")
+    logger.info("[graph] Суддя: Ollama (%s)", model)
+    return ChatOllama(
+        model=model,
+        base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
+        temperature=0.0,
+        num_ctx=int(os.getenv("OLLAMA_NUM_CTX", "8192")),
+    )
+
+
 class RealEstateGraph:
     """Будує та запускає LangGraph-граф: декомпозиція -> підграф уточнення з паралельним RAG -> фінальна відповідь."""
 
@@ -97,19 +161,9 @@ class RealEstateGraph:
         max_iterations: int | None = None,
         max_hallucination_retries: int | None = None,
     ) -> None:
-        self.llm = llm or ChatOllama(
-            model=os.getenv("OLLAMA_MODEL", "qwen2.5:14b"),
-            base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
-            temperature=0.1,
-            num_ctx=int(os.getenv("OLLAMA_NUM_CTX", "8192")),
-        )
+        self.llm = llm or _make_generator_llm()
         # Окрема модель-суддя для перевірки на галюцинації (за замовчуванням — інша модель, ніж генератор)
-        self.judge_llm = judge_llm or ChatOllama(
-            model=os.getenv("OLLAMA_JUDGE_MODEL", "llama3.1:8b"),
-            base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
-            temperature=0.0,
-            num_ctx=int(os.getenv("OLLAMA_NUM_CTX", "8192")),
-        )
+        self.judge_llm = judge_llm or _make_judge_llm()
         self.max_hallucination_retries = (
             max_hallucination_retries if max_hallucination_retries is not None
             else int(os.getenv("HALLUCINATION_MAX_RETRIES", "1"))
@@ -182,8 +236,8 @@ class RealEstateGraph:
             system += prompts.FINAL_ANSWER_FIX_SUFFIX.format(issues=issues)
         logger.info("[graph.final_answer] Контекст для фінальної відповіді: %d символів", len(user_msg))
         response = self.llm.invoke(_messages(system, user_msg))
-        logger.info("[graph.final_answer] Відповідь: %s", _short(response.content, 600))
-        return {"final_answer": str(response.content)}
+        logger.info("[graph.final_answer] Відповідь: %s", _short(_text(response), 600))
+        return {"final_answer": _text(response)}
 
     def hallucination_check(self, state: GraphState) -> dict[str, Any]:
         """Завдання 3: окрема модель перевіряє фінальну відповідь на галюцинації та несуперечливість контексту."""
@@ -257,8 +311,8 @@ class RealEstateGraph:
             "[graph.rag_chain] '%s' → знайдено %d оголошень: %s", _short(query, 120), len(sources),
             [f"{s.get('name')} ({s.get('price')} грн, score={s.get('score')})" for s in sources],
         )
-        logger.info("[graph.rag_chain] Відповідь LLM на '%s': %s", _short(query, 120), _short(response.content))
-        result: SubResult = {"query": query, "iteration": task["iteration"], "answer": str(response.content), "sources": sources}
+        logger.info("[graph.rag_chain] Відповідь LLM на '%s': %s", _short(query, 120), _short(_text(response)))
+        result: SubResult = {"query": query, "iteration": task["iteration"], "answer": _text(response), "sources": sources}
         return {"sub_results": [result]}
 
     def evaluate(self, state: GraphState) -> dict[str, Any]:
