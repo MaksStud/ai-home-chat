@@ -6,6 +6,8 @@ services:
       - "27017:27017"
     volumes:
       - mongodb_data:/data/db
+      # atlas-local зберігає keyfile у /data/configdb — без тому він губиться після перезапуску
+      - mongodb_config:/data/configdb
     restart: unless-stopped
 
   # LLM та модель ембедингів піднімаються в окремому контейнері Ollama
@@ -17,7 +19,10 @@ services:
     volumes:
       - ollama_data:/root/.ollama
     environment:
-      - OLLAMA_NUM_PARALLEL=4
+      # 2 паралельні слоти + flash attention + стиснений KV-кеш, щоб більше шарів qwen2.5:14b влізло у VRAM
+      - OLLAMA_NUM_PARALLEL=2
+      - OLLAMA_FLASH_ATTENTION=1
+      - OLLAMA_KV_CACHE_TYPE=q8_0
       - OLLAMA_KEEP_ALIVE=30m
     healthcheck:
       test: ["CMD", "ollama", "list"]
@@ -25,14 +30,14 @@ services:
       timeout: 5s
       retries: 10
     restart: unless-stopped
-    # Для GPU (NVIDIA Container Toolkit) розкоментуйте:
-    # deploy:
-    #   resources:
-    #     reservations:
-    #       devices:
-    #         - driver: nvidia
-    #           count: all
-    #           capabilities: [gpu]
+    # GPU NVIDIA (Docker Desktop + WSL2). Без NVIDIA GPU — закоментуйте цей блок
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
 
   # Одноразовий контейнер, що завантажує потрібні моделі в Ollama
   ollama-pull:
@@ -72,6 +77,7 @@ services:
 
 volumes:
   mongodb_data:
+  mongodb_config:
   # Іменований том "ollama" — щоб повторно використовувати вже завантажені моделі
   ollama_data:
     name: ollama
