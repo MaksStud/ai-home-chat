@@ -1,3 +1,10 @@
+"""Сервіс збереження оголошень і векторного пошуку в MongoDB.
+
+Містить клас :class:`MongoVectorStoreService`, який зберігає повні документи оголошень, розбиває їх текст
+на фрагменти через LangChain, обчислює embeddings через Ollama та виконує пошук найближчих фрагментів
+(нативний ``$vectorSearch`` або резервний косинусний пошук).
+"""
+
 from dataclasses import asdict
 import logging
 import math
@@ -15,10 +22,11 @@ logger = logging.getLogger(__name__)
 
 
 class MongoVectorStoreService:
-    """
-    Сервіс для збереження повних документів та їх векторних фрагментів у MongoDB:
-    - Колекція `documents`: повний текстовий вміст і метадані оголошень (з індексами по url, city, price).
-    - Колекція `document_chunks`: розбиті через LangChain фрагменти тексту з векторами-вкладеннями та векторним індексом.
+    """Сервіс для збереження повних документів та їх векторних фрагментів у MongoDB.
+
+    - Колекція ``documents``: повний текстовий вміст і метадані оголошень (з індексами по url, city, price).
+    - Колекція ``document_chunks``: розбиті через LangChain фрагменти тексту з векторами-вкладеннями
+      та векторним індексом.
     """
 
     def __init__(
@@ -31,6 +39,16 @@ class MongoVectorStoreService:
         chunk_overlap: int = 80,
         vector_dimensions: int = 768,
     ) -> None:
+        """Підключається до MongoDB, ініціалізує спліттер тексту, модель embeddings та створює індекси.
+
+        :param mongo_uri: URI підключення до MongoDB; за замовчуванням змінна оточення ``MONGO_URI`` або localhost.
+        :param db_name: Назва бази даних.
+        :param embedding_model: Назва моделі Ollama для обчислення embeddings.
+        :param ollama_base_url: Базовий URL Ollama; за замовчуванням ``OLLAMA_BASE_URL`` або ``http://localhost:11434``.
+        :param chunk_size: Максимальний розмір текстового фрагмента в символах.
+        :param chunk_overlap: Перекриття між сусідніми фрагментами в символах.
+        :param vector_dimensions: Розмірність векторів для векторного індексу.
+        """
         self.mongo_uri = mongo_uri or os.getenv("MONGO_URI", "mongodb://localhost:27017/?directConnection=true")
         self.db_name = db_name
         self.vector_dimensions = vector_dimensions
@@ -53,7 +71,11 @@ class MongoVectorStoreService:
         self._ensure_indexes()
 
     def _ensure_indexes(self) -> None:
-        """Створює індекси для швидкого отримання по ключу та векторний індекс для пошуку за схожістю."""
+        """Створює індекси для швидкого отримання по ключу та векторний індекс для пошуку за схожістю.
+
+        За потреби створює колекції ``documents`` і ``document_chunks``. Помилки (наприклад, відсутність підтримки
+        search-індексів) лише логуються як попередження.
+        """
         try:
             existing_cols = self.db.list_collection_names()
             if "documents" not in existing_cols:
@@ -92,26 +114,43 @@ class MongoVectorStoreService:
             logger.warning("[MongoVectorStoreService._ensure_indexes] Попередження під час створення індексів: %s", exc)
 
     def split_text_into_chunks(self, full_text: str) -> list[str]:
-        """Розбиває повний текст документа на фрагменти за допомогою LangChain RecursiveCharacterTextSplitter."""
+        """Розбиває повний текст документа на фрагменти за допомогою LangChain RecursiveCharacterTextSplitter.
+
+        :param full_text: Повний текст документа.
+        :return: Список текстових фрагментів.
+        """
         chunks = self.text_splitter.split_text(full_text)
         logger.info("[MongoVectorStoreService.split_text_into_chunks | Крок 1] Розбито документ на %d фрагмент(ів)", len(chunks))
         return chunks
 
     def generate_embeddings(self, texts: list[str]) -> list[list[float]]:
-        """Генерує вектори-вкладення (embeddings) для списку текстових фрагментів через модель Ollama."""
+        """Генерує вектори-вкладення (embeddings) для списку текстових фрагментів через модель Ollama.
+
+        :param texts: Список текстових фрагментів.
+        :return: Список векторів у тому ж порядку, що й вхідні фрагменти.
+        """
         logger.info("[MongoVectorStoreService.generate_embeddings | Крок 1] Генерація векторів для %d фрагмент(ів)", len(texts))
         return self.embeddings.embed_documents(texts)
 
     def generate_query_embedding(self, query_text: str) -> list[float]:
-        """Генерує вектор-вкладення для пошукового запиту."""
+        """Генерує вектор-вкладення для пошукового запиту.
+
+        :param query_text: Текст пошукового запиту.
+        :return: Вектор-вкладення запиту.
+        """
         logger.info("[MongoVectorStoreService.generate_query_embedding | Крок 1] Генерація вектора для запиту: '%s'", query_text)
         return self.embeddings.embed_query(query_text)
 
     def save_home_document(self, home: Home, source: str = "olx") -> str:
-        """
-        Зберігає повний документ квартири у колекцію `documents`, розбиває його текст на фрагменти,
-        обчислює для кожного фрагмента вектор-вкладення і зберігає їх у колекцію `document_chunks`.
-        Повертає строковий ID збереженого документа.
+        """Зберігає повний документ квартири в MongoDB разом із векторизованими фрагментами.
+
+        Документ записується в колекцію ``documents`` (якщо документ з таким url вже існує — оновлюється,
+        а його старі фрагменти видаляються), текст розбивається на фрагменти, для кожного обчислюється
+        вектор-вкладення, і фрагменти зберігаються в колекцію ``document_chunks``.
+
+        :param home: Об'єкт оголошення для збереження.
+        :param source: Назва джерела оголошення (наприклад, ``olx``).
+        :return: Строковий ID збереженого документа.
         """
         full_text = home.to_full_text()
         doc_data = asdict(home)
@@ -151,7 +190,14 @@ class MongoVectorStoreService:
         return str(doc_id)
 
     def save_homes_batch(self, homes: list[Home], source: str = "olx") -> list[str]:
-        """Зберігає список об'єктів Home у MongoDB разом із фрагментами та векторами."""
+        """Зберігає список об'єктів Home у MongoDB разом із фрагментами та векторами.
+
+        Помилки збереження окремих оголошень логуються й не переривають обробку решти.
+
+        :param homes: Список оголошень для збереження.
+        :param source: Назва джерела оголошень (наприклад, ``olx``).
+        :return: Список строкових ID успішно збережених документів.
+        """
         saved_ids: list[str] = []
         for home in homes:
             try:
@@ -163,7 +209,12 @@ class MongoVectorStoreService:
 
     @staticmethod
     def _cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
-        """Обчислює косинусну схожість між двома векторами."""
+        """Обчислює косинусну схожість між двома векторами.
+
+        :param vec_a: Перший вектор.
+        :param vec_b: Другий вектор.
+        :return: Косинусна схожість; ``0.0``, якщо норма одного з векторів дорівнює нулю.
+        """
         dot = sum(a * b for a, b in zip(vec_a, vec_b))
         norm_a = math.sqrt(sum(a * a for a in vec_a))
         norm_b = math.sqrt(sum(b * b for b in vec_b))
@@ -172,9 +223,16 @@ class MongoVectorStoreService:
         return dot / (norm_a * norm_b)
 
     def search_nearest_vectors(self, query_vector: list[float], top_k: int = 5) -> list[dict[str, Any]]:
-        """
-        За заданим вектором виконує пошук N (top_k) найближчих векторів у MongoDB
-        і повертає текстові вмісти та ID повних документів і фрагментів.
+        """Виконує пошук top_k найближчих векторів у MongoDB за заданим вектором.
+
+        Спочатку пробує нативний ``$vectorSearch`` за індексом ``vector_index``; якщо він недоступний або нічого
+        не повернув — рахує косинусну схожість по всіх фрагментах колекції ``document_chunks``.
+        Потім підтягує повні документи для знайдених фрагментів.
+
+        :param query_vector: Вектор-вкладення запиту.
+        :param top_k: Кількість найближчих фрагментів для повернення.
+        :return: Список словників з ID і текстом фрагмента, ID і повним текстом документа, url, photo_ulr,
+            назвою, ціною та оцінкою схожості (``score``).
         """
         logger.info("[MongoVectorStoreService.search_nearest_vectors | Крок 1] Пошук %d найближчих векторів", top_k)
         matched_chunks: list[dict[str, Any]] = []
@@ -257,6 +315,11 @@ class MongoVectorStoreService:
         return results
 
     def search_by_text(self, query_text: str, top_k: int = 5) -> list[dict[str, Any]]:
-        """Генерує вектор для текстового запиту та повертає top_k найближчих фрагментів і документів з MongoDB."""
+        """Генерує вектор для текстового запиту та повертає top_k найближчих фрагментів і документів з MongoDB.
+
+        :param query_text: Текст пошукового запиту.
+        :param top_k: Кількість найближчих фрагментів для повернення.
+        :return: Результати у форматі :meth:`search_nearest_vectors`.
+        """
         query_vector = self.generate_query_embedding(query_text)
         return self.search_nearest_vectors(query_vector=query_vector, top_k=top_k)

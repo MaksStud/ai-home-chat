@@ -1,3 +1,9 @@
+"""Парсер оголошень довгострокової оренди квартир з OLX.ua.
+
+Містить клас :class:`OlxParser` — реалізацію :class:`AbstractParser`, що формує пошукові URL OLX з фільтрами,
+витягує посилання на оголошення зі сторінки пошуку та парсить сторінку оголошення в об'єкт :class:`Home`.
+"""
+
 import json
 import logging
 import re
@@ -12,7 +18,12 @@ logger = logging.getLogger(__name__)
 
 
 class OlxParser(AbstractParser):
-    """Парсер оголошень довгострокової оренди квартир з OLX.ua."""
+    """Парсер оголошень довгострокової оренди квартир з OLX.ua.
+
+    :cvar base_url: Базовий URL сайту OLX.
+    :cvar CITY_SLUGS: Відповідність назв міст (укр./англ., у нижньому регістрі) до slug міста в URL OLX.
+    :cvar ROOMS_MAP: Відповідність кількості кімнат (1..5) до значення фільтра ``number_of_rooms_string`` OLX.
+    """
 
     base_url: str = "https://www.olx.ua"
 
@@ -55,15 +66,39 @@ class OlxParser(AbstractParser):
         self, category_path: str = "/d/uk/nedvizhimost/kvartiry/dolgosrochnaya-arenda-kvartir",
         currency: str = "UAH", **kwargs: Any,
     ) -> None:
+        """Ініціалізує парсер OLX із заданою категорією та валютою пошуку.
+
+        :param category_path: Шлях категорії OLX (без кінцевого ``/``), за замовчуванням — довгострокова оренда квартир.
+        :param currency: Валюта, в якій OLX фільтрує та показує ціни (наприклад, ``UAH``).
+        :param kwargs: Параметри, що передаються в конструктор :class:`AbstractParser`.
+        """
         super().__init__(**kwargs)
         self.category_path = category_path.rstrip("/")
         self.currency = currency
 
     def _resolve_city_slug(self, city: str) -> str:
+        """Перетворює назву міста на slug, який використовується в URL OLX.
+
+        :param city: Назва міста українською або англійською.
+        :return: Slug міста з ``CITY_SLUGS`` або нормалізована (lower/strip) назва, якщо відповідності немає.
+        """
         clean_city = city.strip().lower()
         return self.CITY_SLUGS.get(clean_city, clean_city)
 
     def _build_search_url(self, city: str, price_from: int, price_to: int, page: int = 1, **filters: Any) -> str:
+        """Формує URL сторінки пошуку OLX з ціною, фільтрами та текстовим запитом.
+
+        Підтримувані фільтри: ``rooms`` (число або список 1..5), ``area_from``, ``area_to``, ``kitchen_area_from``,
+        ``floor_from``, ``floor_to``, ``total_floors_from``, ``total_floors_to``, ``no_commission``, ``only_owner``,
+        ``pets_allowed``, а також ``district``, ``street``, ``search_query`` — вони об'єднуються в сегмент ``/q-.../``.
+
+        :param city: Назва міста.
+        :param price_from: Мінімальна ціна; ігнорується, якщо не більше 0.
+        :param price_to: Максимальна ціна; ігнорується, якщо не більше 0.
+        :param page: Номер сторінки результатів (параметр ``page`` додається лише для сторінок після першої).
+        :param filters: Додаткові фільтри пошуку (див. перелік вище).
+        :return: Повний URL сторінки пошуку OLX.
+        """
         city_slug = self._resolve_city_slug(city)
         params: dict[str, str | int | float] = {"currency": self.currency}
 
@@ -131,6 +166,14 @@ class OlxParser(AbstractParser):
         return final_url
 
     def _parse_listing_urls(self, search_html: str) -> list[str]:
+        """Витягує посилання на оголошення зі сторінки пошуку OLX.
+
+        Якщо OLX нічого не знайшов за фільтрами, повертається порожній список (рекомендовані оголошення з інших
+        категорій ігноруються). Інакше беруться картки лише з першого ``listing-grid``.
+
+        :param search_html: HTML-вміст сторінки пошуку.
+        :return: Список унікальних абсолютних URL оголошень (без query-параметрів).
+        """
         soup = BeautifulSoup(search_html, "lxml")
         urls: list[str] = []
 
@@ -157,7 +200,11 @@ class OlxParser(AbstractParser):
 
     @staticmethod
     def _extract_number(text: str) -> int | float:
-        """Витягує перше число (ціле або дробове) з рядка, ігноруючи пробіли між розрядами."""
+        """Витягує перше число (ціле або дробове) з рядка, ігноруючи пробіли між розрядами.
+
+        :param text: Рядок, що містить число (кома трактується як десятковий роздільник).
+        :return: Знайдене число як ``int`` (якщо ціле) або ``float``; ``0``, якщо числа немає.
+        """
         cleaned = text.replace("\xa0", "").replace(" ", "").replace(",", ".")
         match = re.search(r"\d+(?:\.\d+)?", cleaned)
         if not match:
@@ -166,6 +213,15 @@ class OlxParser(AbstractParser):
         return int(val) if val.is_integer() else val
 
     def _parse_home_detail(self, detail_html: str, url: str) -> Home:
+        """Парсить сторінку оголошення OLX і формує об'єкт :class:`Home`.
+
+        Витягує назву, ціну й валюту, місто та район (з breadcrumbs, із резервом із JSON-LD), головне фото,
+        опис та параметри квартири з блоку ``ad-parameters-container``.
+
+        :param detail_html: HTML-вміст сторінки оголошення.
+        :param url: URL оголошення.
+        :return: Заповнений об'єкт :class:`Home`.
+        """
         soup = BeautifulSoup(detail_html, "lxml")
 
         # 1. Назва оголошення

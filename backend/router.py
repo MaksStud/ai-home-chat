@@ -1,3 +1,9 @@
+"""Роутер FastAPI з ендпоінтами AI-агента з нерухомості.
+
+Містить ендпоінти: головна сторінка фронтенду (``/``), чат з агентом (``/ask``), векторний пошук
+серед збережених оголошень (``/vector-search``), скидання історії чату (``/reset``) та запит до
+LangGraph-графа (``/graph/ask``).
+"""
 import logging
 from pathlib import Path
 import time
@@ -19,6 +25,10 @@ _graph: RealEstateGraph | None = None
 
 
 def get_graph() -> RealEstateGraph:
+    """Лінива ініціалізація LangGraph-графа агента.
+
+    :return: Єдиний (singleton) екземпляр RealEstateGraph.
+    """
     global _graph
     if _graph is None:
         _graph = RealEstateGraph()
@@ -29,23 +39,43 @@ FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 
 @router.get("/")
 def index() -> FileResponse:
+    """Повертає головну сторінку фронтенду.
+
+    :return: Файл ``frontend/index.html``.
+    """
     return FileResponse(FRONTEND_DIR / "index.html")
 
 
 @router.get("/ask", response_model=AskResponse)
 def ask_get(query: str) -> AskResponse:
+    """Надсилає запит агенту (GET) з урахуванням історії діалогу.
+
+    :param query: Текст запиту користувача.
+    :return: Відповідь агента.
+    """
     response = agent.ask(query=query)
     return AskResponse(answer=response)
 
 
 @router.post("/ask", response_model=AskResponse)
 def ask_post(payload: AskRequest) -> AskResponse:
+    """Надсилає запит агенту (POST) з урахуванням історії діалогу.
+
+    :param payload: Тіло запиту з текстом запиту користувача.
+    :return: Відповідь агента.
+    """
     response = agent.ask(query=payload.query)
     return AskResponse(answer=response)
 
 
 @router.get("/vector-search", response_model=VectorSearchResponse)
 def vector_search_get(query: str, top_k: int = 5) -> VectorSearchResponse:
+    """Виконує векторний пошук серед збережених у MongoDB оголошень (GET).
+
+    :param query: Текстовий опис бажаної квартири.
+    :param top_k: Кількість найближчих фрагментів, які потрібно повернути.
+    :return: Знайдені фрагменти оголошень.
+    """
     vector_store = get_vector_store()
     matches = vector_store.search_by_text(query_text=query, top_k=top_k)
     return VectorSearchResponse(results=matches)
@@ -53,6 +83,11 @@ def vector_search_get(query: str, top_k: int = 5) -> VectorSearchResponse:
 
 @router.post("/vector-search", response_model=VectorSearchResponse)
 def vector_search_post(payload: VectorSearchRequest) -> VectorSearchResponse:
+    """Виконує векторний пошук серед збережених у MongoDB оголошень (POST).
+
+    :param payload: Тіло запиту з текстом пошуку та кількістю результатів ``top_k``.
+    :return: Знайдені фрагменти оголошень.
+    """
     vector_store = get_vector_store()
     matches = vector_store.search_by_text(query_text=payload.query, top_k=payload.top_k)
     return VectorSearchResponse(results=matches)
@@ -60,13 +95,23 @@ def vector_search_post(payload: VectorSearchRequest) -> VectorSearchResponse:
 
 @router.post("/reset", response_model=StatusResponse)
 def reset_chat() -> StatusResponse:
+    """Скидає історію діалогу агента, залишаючи лише системний промпт.
+
+    :return: Статус ``ok``.
+    """
     agent.reset_history()
     return StatusResponse(status="ok")
 
 
 @router.post("/graph/ask", response_model=GraphAskResponse)
 def graph_ask(payload: GraphAskRequest) -> GraphAskResponse:
-    """LangGraph: декомпозиція -> паралельний RAG з циклом уточнень -> фінальна відповідь."""
+    """Обробляє запит через LangGraph-граф агента.
+
+    Конвеєр: декомпозиція -> паралельний RAG з циклом уточнень -> фінальна відповідь.
+
+    :param payload: Тіло запиту з текстом запиту та параметрами графа (``fetch_fresh``, ``min_score``, ``max_iterations``).
+    :return: Фінальна відповідь графа разом із підзапитами, оцінками, результатами RAG та перевіркою на галюцинації.
+    """
     logger.info("[/graph/ask] Новий запит: '%s' (fetch_fresh=%s, min_score=%s, max_iterations=%s)",
                 payload.query, payload.fetch_fresh, payload.min_score, payload.max_iterations)
     started = time.time()
