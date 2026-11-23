@@ -4,9 +4,11 @@
 серед збережених оголошень (``/vector-search``), скидання історії чату (``/reset``) та запит до
 LangGraph-графа (``/graph/ask``).
 """
+from datetime import datetime, timezone
 import logging
 from pathlib import Path
 import time
+from typing import Any
 from fastapi import APIRouter
 from fastapi.responses import FileResponse
 
@@ -103,6 +105,52 @@ def reset_chat() -> StatusResponse:
     return StatusResponse(status="ok")
 
 
+def _save_graph_run(payload: GraphAskRequest, state: dict[str, Any], duration: float) -> str:
+    """Зберігає хід роботи графа в MongoDB (колекція ``graph_runs``).
+
+    Повні тексти оголошень не дублюються — для джерел зберігаються лише ``document_id``/``chunk_id``,
+    назва, ціна, посилання та схожість. Помилка запису лише логується і не ламає відповідь користувачу.
+
+    :param payload: Початковий запит користувача з параметрами графа.
+    :param state: Фінальний стан графа після виконання.
+    :param duration: Тривалість обробки запиту в секундах.
+    :return: ID збереженого запуску або порожній рядок, якщо зберегти не вдалося.
+    """
+    source_keys = ("document_id", "chunk_id", "name", "price", "url", "score")
+    run = {
+        "created_at": datetime.now(timezone.utc),
+        "duration_sec": round(duration, 1),
+        "user_query": payload.query,
+        "params": {
+            "fetch_fresh": payload.fetch_fresh,
+            "min_score": state.get("min_score"),
+            "max_iterations": state.get("max_iterations"),
+        },
+        "fetch_report": state.get("fetch_report", ""),
+        "sub_queries": state.get("sub_queries", []),
+        "sub_results": [
+            {
+                "query": r["query"],
+                "iteration": r["iteration"],
+                "answer": r["answer"],
+                "sources": [{k: s.get(k) for k in source_keys} for s in r.get("sources", [])],
+            }
+            for r in state.get("sub_results", [])
+        ],
+        "iterations": state.get("iteration", 1),
+        "score": state.get("score", 0),
+        "score_history": state.get("score_history", []),
+        "final_answer": state.get("final_answer", ""),
+        "hallucination_check": state.get("hallucination_check", {}),
+        "answer_versions": state.get("answer_versions", []),
+    }
+    try:
+        return get_vector_store().save_graph_run(run)
+    except Exception as exc:
+        logger.warning("[/graph/ask] Не вдалося зберегти запуск графа в MongoDB: %s", exc)
+        return ""
+
+
 @router.post("/graph/ask", response_model=GraphAskResponse)
 def graph_ask(payload: GraphAskRequest) -> GraphAskResponse:
     """Обробляє запит через LangGraph-граф агента.
@@ -119,8 +167,11 @@ def graph_ask(payload: GraphAskRequest) -> GraphAskResponse:
         query=payload.query, fetch_fresh=payload.fetch_fresh,
         min_score=payload.min_score, max_iterations=payload.max_iterations,
     )
-    logger.info("[/graph/ask] Готово за %.0f с", time.time() - started)
+    duration = time.time() - started
+    logger.info("[/graph/ask] Готово за %.0f с", duration)
+    run_id = _save_graph_run(payload, state, duration)
     return GraphAskResponse(
+        run_id=run_id,
         answer=state.get("final_answer", ""),
         sub_queries=state.get("sub_queries", []),
         iterations=state.get("iteration", 1),

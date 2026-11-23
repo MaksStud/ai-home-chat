@@ -13,7 +13,7 @@ from typing import Any
 from bson import ObjectId
 from langchain_ollama import OllamaEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from pymongo import ASCENDING, MongoClient
+from pymongo import ASCENDING, DESCENDING, MongoClient
 from pymongo.operations import SearchIndexModel
 
 from agent.models.home import Home
@@ -59,6 +59,8 @@ class MongoVectorStoreService:
         self.db = self.client[self.db_name]
         self.documents_col = self.db["documents"]
         self.chunks_col = self.db["document_chunks"]
+        # Історія запусків LangGraph-графа: запит, декомпозиція, RAG-відповіді, оцінки, фінальна відповідь, перевірка
+        self.graph_runs_col = self.db["graph_runs"]
 
         logger.info("[MongoVectorStoreService.__init__ | Крок 2] Ініціалізація RecursiveCharacterTextSplitter та OllamaEmbeddings")
         self.text_splitter = RecursiveCharacterTextSplitter(
@@ -89,6 +91,7 @@ class MongoVectorStoreService:
 
             logger.info("[MongoVectorStoreService._ensure_indexes | Крок 2] Створення індексів у колекції 'document_chunks'")
             self.chunks_col.create_index([("document_id", ASCENDING)], name="idx_document_id")
+            self.graph_runs_col.create_index([("created_at", DESCENDING)], name="idx_created_at")
 
             existing_search_indexes = [idx.get("name") for idx in self.chunks_col.list_search_indexes()]
             if "vector_index" not in existing_search_indexes:
@@ -313,6 +316,18 @@ class MongoVectorStoreService:
 
         logger.info("[MongoVectorStoreService.search_nearest_vectors | Крок 3] Знайдено %d релевантних фрагментів", len(results))
         return results
+
+    def save_graph_run(self, run: dict[str, Any]) -> str:
+        """Зберігає один запуск LangGraph-графа у колекцію ``graph_runs``.
+
+        Документ містить запит користувача, підзапити після декомпозиції, відповіді паралельних RAG-ланцюжків
+        (з ID знайдених документів і фрагментів), історію оцінок, фінальну відповідь і результат перевірки на галюцинації.
+
+        :param run: Словник з даними запуску графа (див. ``backend.router.graph_ask``).
+        :return: Строковий ID збереженого документа в ``graph_runs``.
+        """
+        logger.info("[MongoVectorStoreService.save_graph_run | Крок 1] Збереження запуску графа у 'graph_runs'")
+        return str(self.graph_runs_col.insert_one(dict(run)).inserted_id)
 
     def search_by_text(self, query_text: str, top_k: int = 5) -> list[dict[str, Any]]:
         """Генерує вектор для текстового запиту та повертає top_k найближчих фрагментів і документів з MongoDB.

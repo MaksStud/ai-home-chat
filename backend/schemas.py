@@ -81,6 +81,7 @@ class GraphAskResponse(BaseModel):
     :ivar fetch_report: Звіт про парсинг свіжих оголошень.
     :ivar hallucination_check: Результат перевірки відповіді на галюцинації.
     :ivar answer_versions: Версії відповіді, згенеровані на різних ітераціях.
+    :ivar run_id: ID запуску графа в колекції ``graph_runs`` MongoDB (порожній, якщо зберегти не вдалося).
     """
 
     answer: str
@@ -93,3 +94,4 @@ class GraphAskResponse(BaseModel):
     fetch_report: str = ""
     hallucination_check: dict[str, Any] = {}
     answer_versions: list[dict[str, Any]] = []
+    run_id: str = ""
