@@ -1,3 +1,9 @@
+"""Інструменти (LangChain Tools) AI-агента для пошуку квартир.
+
+Містить реєстр парсерів сайтів оголошень, ліниву ініціалізацію векторного сховища MongoDB,
+інструмент ``search_apartments`` (парсинг оголошень зі збереженням у MongoDB) та
+інструмент ``vector_search_saved_apartments`` (семантичний пошук серед збережених оголошень).
+"""
 from dataclasses import asdict
 import json
 import logging
@@ -23,7 +29,10 @@ _vector_store: MongoVectorStoreService | None = None
 
 
 def get_vector_store() -> MongoVectorStoreService:
-    """Лінива ініціалізація сервісу MongoDB + Vector Store."""
+    """Лінива ініціалізація сервісу MongoDB + Vector Store.
+
+    :return: Єдиний (singleton) екземпляр сервісу векторного сховища MongoDB.
+    """
     global _vector_store
     if _vector_store is None:
         _vector_store = MongoVectorStoreService()
@@ -31,7 +40,13 @@ def get_vector_store() -> MongoVectorStoreService:
 
 
 def _serialize_home_for_llm(home: Home, source_name: str, doc_id: str | None = None) -> dict[str, Any]:
-    """Готує словник квартири з готовими Markdown-полями фото та посилання для 100% відображення моделлю."""
+    """Готує словник квартири з готовими Markdown-полями фото та посилання для 100% відображення моделлю.
+
+    :param home: Об'єкт квартири, отриманий з парсера.
+    :param source_name: Назва джерела (сайту), з якого отримано оголошення.
+    :param doc_id: ID документа в MongoDB; якщо передано — додається як поле ``document_id``.
+    :return: Словник полів квартири без ``raw_file_path`` з полями ``source``, ``markdown_photo`` та ``markdown_link``.
+    """
     item = asdict(home)
     item.pop("raw_file_path", None)
     item["source"] = source_name
@@ -52,9 +67,9 @@ def search_apartments(
     no_commission: bool = False, only_owner: bool = False, pets_allowed: bool = False,
     sources: list[str] | str | None = None, max_items: int = 5,
 ) -> str:
-    """
-    Шукає оголошення оренди квартир з одного або декількох сайтів за розширеними фільтрами,
-    зберігає оригінали на диск, а повні тексти та векторні фрагменти — у MongoDB.
+    """Шукає оголошення оренди квартир з одного або декількох сайтів за розширеними фільтрами.
+
+    Зберігає оригінали на диск, а повні тексти та векторні фрагменти — у MongoDB.
 
     :param city: Місто пошуку українською (наприклад: 'Львів', 'Київ', 'Одеса').
     :param price_from: Мінімальна ціна оренди в грн (UAH).
@@ -73,6 +88,8 @@ def search_apartments(
     :param pets_allowed: True, якщо користувач планує проживати з домашніми тваринами (котик/песик).
     :param sources: Список сайтів для парсингу (доступні: ['olx']). Якщо None — бере з усіх доступних.
     :param max_items: Максимальна кількість квартир з кожного сайту (за замовчуванням 5).
+    :return: JSON-список знайдених квартир з інструкцією щодо виводу фото та посилань
+        або повідомлення, що нічого не знайдено.
     """
     logger.info("[search_apartments | Крок 1] Визначення джерел парсингу (передано sources=%s)", sources)
     if isinstance(sources, str):
@@ -166,12 +183,14 @@ def search_apartments(
 
 @tool
 def vector_search_saved_apartments(query_text: str, top_k: int = 5) -> str:
-    """
-    Виконує векторний пошук N (top_k) найближчих фрагментів оголошень у базі даних MongoDB за семантичною схожістю.
-    Повертає текстові вмісти та ID повних документів і фрагментів.
+    """Виконує векторний пошук N (top_k) найближчих фрагментів оголошень у MongoDB за семантичною схожістю.
+
+    Пошук ведеться у базі даних MongoDB. Повертає текстові вмісти та ID повних документів і фрагментів.
 
     :param query_text: Текстовий опис бажаної квартири для векторного пошуку в MongoDB.
     :param top_k: Кількість найближчих фрагментів (N), які потрібно повернути.
+    :return: JSON-список знайдених фрагментів з інструкцією щодо виводу фото та посилань
+        або повідомлення, що нічого не знайдено.
     """
     logger.info("[vector_search_saved_apartments | Крок 1] Векторний пошук у MongoDB (query='%s', top_k=%d)", query_text, top_k)
     vector_store = get_vector_store()

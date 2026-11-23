@@ -44,17 +44,37 @@ MAX_DOC_CHARS = 1500
 
 
 def _default_vector_search(query: str, top_k: int) -> list[dict[str, Any]]:
+    """
+    Векторний пошук за замовчуванням у MongoDB через спільне векторне сховище агента.
+
+    :param query: Текст запиту для пошуку.
+    :param top_k: Максимальна кількість результатів.
+    :return: Список знайдених фрагментів оголошень (document_id, chunk_text, url, score тощо).
+    """
     from agent.service.llm.tools import get_vector_store
     return get_vector_store().search_by_text(query_text=query, top_k=top_k)
 
 
 def _default_fetch(params: dict[str, Any]) -> str:
+    """
+    Довантаження свіжих оголошень з OLX за замовчуванням через інструмент ``search_apartments`` (Завдання 1).
+
+    :param params: Параметри пошуку (місто, ціна, кімнати тощо) у форматі аргументів інструмента.
+    :return: Текстовий результат інструмента (JSON зі списком оголошень або повідомлення про помилку).
+    """
     from agent.service.llm.tools import search_apartments
     return str(search_apartments.invoke(params))
 
 
 def _text(message: Any) -> str:
-    """Текст відповіді моделі. Gemini повертає content списком частин, Ollama — рядком."""
+    """
+    Текст відповіді моделі.
+
+    Gemini повертає content списком частин, Ollama — рядком; функція зводить обидва варіанти до рядка.
+
+    :param message: Повідомлення моделі (або будь-яке значення без атрибута ``content``).
+    :return: Текст відповіді.
+    """
     content = getattr(message, "content", message)
     if isinstance(content, str):
         return content
@@ -64,15 +84,33 @@ def _text(message: Any) -> str:
 
 
 def _short(text: Any, limit: int = 400) -> str:
-    """Скорочений однорядковий вигляд тексту для логів."""
+    """
+    Скорочений однорядковий вигляд тексту для логів.
+
+    :param text: Довільне значення, що буде перетворене на рядок.
+    :param limit: Максимальна довжина результату (без урахування символу «…»).
+    :return: Текст без переносів рядків, обрізаний до ``limit`` символів.
+    """
     s = " ".join(str(text).split())
     return s if len(s) <= limit else s[:limit] + "…"
 
 
 def _logged(name: str, fn: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
-    """Обгортка вузла графа: логує старт, тривалість і ключі оновлення стану."""
+    """
+    Обгортка вузла графа: логує старт, тривалість і ключі оновлення стану.
+
+    :param name: Назва вузла для логів.
+    :param fn: Функція вузла, що приймає стан і повертає оновлення стану.
+    :return: Обгорнута функція вузла з тією ж сигнатурою.
+    """
     @functools.wraps(fn)
     def wrapper(state: Any) -> dict[str, Any]:
+        """
+        Викликає вузол графа з логуванням старту, тривалості та оновлених ключів стану.
+
+        :param state: Стан графа (або вхід RAG-вузла), переданий LangGraph.
+        :return: Оновлення стану, повернене обгорнутим вузлом.
+        """
         extra = f" '{_short(state.get('query'), 120)}'" if isinstance(state, dict) and "query" in state else ""
         logger.info("[graph] ▶ %s%s — старт", name, extra)
         started = time.time()
@@ -83,10 +121,23 @@ def _logged(name: str, fn: Callable[..., dict[str, Any]]) -> Callable[..., dict[
 
 
 def _messages(system: str, user: str) -> list:
+    """
+    Формує список повідомлень для виклику моделі.
+
+    :param system: Текст системного промпту.
+    :param user: Текст повідомлення користувача.
+    :return: Список із системного та користувацького повідомлень.
+    """
     return [SystemMessage(content=system), HumanMessage(content=user)]
 
 
 def _format_results(results: list[SubResult]) -> str:
+    """
+    Форматує відповіді на підзапити у текстові блоки для промптів.
+
+    :param results: Результати RAG-ланцюжків.
+    :return: Текст із блоками «Підзапит N (ітерація K)» або «Відповідей ще немає.», якщо результатів немає.
+    """
     blocks = []
     for idx, res in enumerate(results, start=1):
         blocks.append(f"### Підзапит {idx} (ітерація {res['iteration']}): {res['query']}\n{res['answer']}")
@@ -95,8 +146,13 @@ def _format_results(results: list[SubResult]) -> str:
 
 def _make_generator_llm() -> BaseChatModel:
     """
-    Основна модель графа. LLM_PROVIDER=gemini — Google Gemini (швидко, потрібен GOOGLE_API_KEY),
+    Створює основну модель графа.
+
+    LLM_PROVIDER=gemini — Google Gemini (швидко, потрібен GOOGLE_API_KEY),
     інакше — локальна модель в Ollama (OLLAMA_MODEL).
+
+    :return: Чат-модель генератора.
+    :raises RuntimeError: Якщо LLM_PROVIDER=gemini, але не задано GOOGLE_API_KEY.
     """
     provider = os.getenv("LLM_PROVIDER", "ollama").strip().lower()
     if provider == "gemini":
@@ -121,9 +177,13 @@ def _make_generator_llm() -> BaseChatModel:
 
 def _make_judge_llm() -> BaseChatModel:
     """
-    Окрема модель-суддя для перевірки на галюцинації (Завдання 3).
+    Створює окрему модель-суддю для перевірки на галюцинації (Завдання 3).
+
     JUDGE_PROVIDER=gemini — Gemini (GEMINI_JUDGE_MODEL, має відрізнятися від генератора GEMINI_MODEL),
     інакше — локальна модель в Ollama (OLLAMA_JUDGE_MODEL).
+
+    :return: Чат-модель судді.
+    :raises RuntimeError: Якщо JUDGE_PROVIDER=gemini, але не задано GOOGLE_API_KEY.
     """
     provider = os.getenv("JUDGE_PROVIDER", "ollama").strip().lower()
     if provider == "gemini":
@@ -148,7 +208,11 @@ def _make_judge_llm() -> BaseChatModel:
 
 
 class RealEstateGraph:
-    """Будує та запускає LangGraph-граф: декомпозиція -> підграф уточнення з паралельним RAG -> фінальна відповідь."""
+    """
+    Будує та запускає LangGraph-граф: декомпозиція -> підграф уточнення з паралельним RAG -> фінальна відповідь.
+
+    Після фінальної відповіді окрема модель-суддя перевіряє її на галюцинації; за потреби відповідь перегенеровується.
+    """
 
     def __init__(
         self,
@@ -161,6 +225,19 @@ class RealEstateGraph:
         max_iterations: int | None = None,
         max_hallucination_retries: int | None = None,
     ) -> None:
+        """
+        Ініціалізує моделі, функції пошуку та параметри циклів і компілює граф.
+
+        :param llm: Основна модель-генератор; якщо None — створюється з env (LLM_PROVIDER).
+        :param judge_llm: Модель-суддя для перевірки на галюцинації; якщо None — створюється з env (JUDGE_PROVIDER).
+        :param vector_search: Функція векторного пошуку ``(query, top_k) -> list[dict]``; за замовчуванням — MongoDB.
+        :param fetch: Функція довантаження оголошень з OLX ``(params) -> str``; за замовчуванням — ``search_apartments``.
+        :param top_k: Кількість фрагментів, що повертає векторний пошук для одного підзапиту.
+        :param min_score: Поріг оцінки повноти (0-100); якщо None — GRAPH_MIN_SCORE (75).
+        :param max_iterations: Максимум ітерацій підграфа уточнення; якщо None — GRAPH_MAX_ITERATIONS (3).
+        :param max_hallucination_retries: Максимум перегенерацій після невдалої перевірки;
+            якщо None — HALLUCINATION_MAX_RETRIES (1).
+        """
         self.llm = llm or _make_generator_llm()
         # Окрема модель-суддя для перевірки на галюцинації (за замовчуванням — інша модель, ніж генератор)
         self.judge_llm = judge_llm or _make_judge_llm()
@@ -178,7 +255,14 @@ class RealEstateGraph:
     # ------------------------------------------------------------------ вузли основного графа
 
     def fetch_data(self, state: GraphState) -> dict[str, Any]:
-        """Крок 2: за потреби оновлює базу свіжими оголошеннями з OLX перед RAG-пошуком (Завдання 1)."""
+        """
+        Крок 2: за потреби оновлює базу свіжими оголошеннями з OLX перед RAG-пошуком (Завдання 1).
+
+        Модель витягує з запиту параметри пошуку (:class:`SearchParams`); якщо місто не вказано, оновлення пропускається.
+
+        :param state: Поточний стан графа.
+        :return: Оновлення стану з ключем ``fetch_report`` — текстовим звітом про оновлення даних.
+        """
         if not state.get("fetch_fresh", True):
             return {"fetch_report": "Оновлення даних пропущено."}
         try:
@@ -207,7 +291,14 @@ class RealEstateGraph:
         return {"fetch_report": report}
 
     def decompose(self, state: GraphState) -> dict[str, Any]:
-        """Крок 1: декомпозиція запиту користувача на кілька простіших підзапитів."""
+        """
+        Крок 1: декомпозиція запиту користувача на кілька простіших підзапитів.
+
+        Залишає не більше 5 підзапитів; якщо декомпозиція не вдалася — використовується сам запит.
+
+        :param state: Поточний стан графа.
+        :return: Оновлення стану: ``sub_queries``, ``pending_queries``, ``iteration``, ``min_score``, ``max_iterations``.
+        """
         try:
             result = self.llm.with_structured_output(Decomposition).invoke(
                 _messages(prompts.DECOMPOSE_PROMPT, state["user_query"])
@@ -227,7 +318,14 @@ class RealEstateGraph:
         }
 
     def final_answer(self, state: GraphState) -> dict[str, Any]:
-        """Фінальний вузол: окремий виклик моделі з усім контекстом формує відповідь з відповідей на підзапити."""
+        """
+        Фінальний вузол: окремий виклик моделі з усім контекстом формує відповідь з відповідей на підзапити.
+
+        Якщо попередня перевірка на галюцинації не пройдена, до системного промпту додається список знайдених проблем.
+
+        :param state: Поточний стан графа.
+        :return: Оновлення стану з ключем ``final_answer``.
+        """
         user_msg = self._full_context(state)
         system = prompts.FINAL_ANSWER_PROMPT
         previous_check = state.get("hallucination_check") or {}
@@ -240,7 +338,15 @@ class RealEstateGraph:
         return {"final_answer": _text(response)}
 
     def hallucination_check(self, state: GraphState) -> dict[str, Any]:
-        """Завдання 3: окрема модель перевіряє фінальну відповідь на галюцинації та несуперечливість контексту."""
+        """
+        Завдання 3: окрема модель перевіряє фінальну відповідь на галюцинації та несуперечливість контексту.
+
+        Судді передається запит, усі оголошення-джерела, відповіді на підзапити та фінальна відповідь.
+        У разі помилки виклику відповідь вважається несуперечливою (score=-1, з полем ``error``).
+
+        :param state: Поточний стан графа.
+        :return: Оновлення стану: ``hallucination_check``, ``hallucination_retries``, ``answer_versions``.
+        """
         context_docs: dict[str, str] = {}
         for res in state.get("sub_results", []):
             for s in res.get("sources", []):
@@ -279,7 +385,12 @@ class RealEstateGraph:
     # ------------------------------------------------------------------ вузли підграфа уточнення
 
     def rag_chain(self, task: RagTask) -> dict[str, Any]:
-        """RAG-ланцюжок для одного підзапиту: векторний пошук у MongoDB + запит до LLM."""
+        """
+        RAG-ланцюжок для одного підзапиту: векторний пошук у MongoDB + запит до LLM.
+
+        :param task: Вхід паралельного RAG-вузла (підзапит і номер ітерації).
+        :return: Оновлення стану з ключем ``sub_results`` — список з одним :class:`SubResult`.
+        """
         query = task["query"]
         try:
             matches = self.vector_search(query, self.top_k)
@@ -316,7 +427,12 @@ class RealEstateGraph:
         return {"sub_results": [result]}
 
     def evaluate(self, state: GraphState) -> dict[str, Any]:
-        """Збирає всі результати підзапитів і оцінює відповідь у шкалі 0-100."""
+        """
+        Збирає всі результати підзапитів і оцінює відповідь у шкалі 0-100.
+
+        :param state: Поточний стан графа.
+        :return: Оновлення стану: ``score``, ``score_reasoning``, ``missing_aspects``, ``score_history``.
+        """
         user_msg = (
             f"Початковий запит:\n{state['user_query']}\n\n"
             f"Підзапити та відповіді:\n{_format_results(state.get('sub_results', []))}"
@@ -339,7 +455,14 @@ class RealEstateGraph:
         }
 
     def clarify(self, state: GraphState) -> dict[str, Any]:
-        """Генерує уточнюючі запити, які циклічно повертаються на вхід паралельних RAG-ланцюжків."""
+        """
+        Генерує уточнюючі запити, які циклічно повертаються на вхід паралельних RAG-ланцюжків.
+
+        Залишає не більше 3 запитів; якщо генерація не вдалася — використовує нерозкриті аспекти або сам запит.
+
+        :param state: Поточний стан графа.
+        :return: Оновлення стану: ``pending_queries`` та збільшений на 1 ``iteration``.
+        """
         asked = [r["query"] for r in state.get("sub_results", [])]
         user_msg = (
             f"Початковий запит:\n{state['user_query']}\n\n"
@@ -361,7 +484,12 @@ class RealEstateGraph:
 
     @staticmethod
     def dispatch(state: GraphState) -> list[Send]:
-        """Паралельний запуск RAG-ланцюжка для кожного запиту з pending_queries."""
+        """
+        Паралельний запуск RAG-ланцюжка для кожного запиту з pending_queries.
+
+        :param state: Поточний стан графа.
+        :return: Список команд ``Send`` до вузла ``rag_chain`` — по одній на запит.
+        """
         return [
             Send("rag_chain", {"query": q, "iteration": state.get("iteration", 1)})
             for q in state.get("pending_queries", [])
@@ -369,6 +497,12 @@ class RealEstateGraph:
 
     @staticmethod
     def route_after_evaluate(state: GraphState) -> str:
+        """
+        Маршрутизація після оцінювання: вихід з підграфа або ще одна ітерація уточнення.
+
+        :param state: Поточний стан графа.
+        :return: ``"done"``, якщо оцінка не нижча за поріг або досягнуто max_iterations, інакше ``"clarify"``.
+        """
         if state.get("score", 0) >= state.get("min_score", 75):
             logger.info("[graph.route] Оцінка прийнятна → вихід з підграфа")
             return "done"
@@ -379,6 +513,12 @@ class RealEstateGraph:
         return "clarify"
 
     def route_after_check(self, state: GraphState) -> str:
+        """
+        Маршрутизація після перевірки на галюцинації: завершення або перегенерація фінальної відповіді.
+
+        :param state: Поточний стан графа.
+        :return: ``"done"``, якщо перевірку пройдено або вичерпано ліміт перегенерацій, інакше ``"regenerate"``.
+        """
         check = state.get("hallucination_check") or {}
         if check.get("consistent", True):
             return "done"
@@ -390,7 +530,12 @@ class RealEstateGraph:
 
     @staticmethod
     def _collect_sources(results: list[SubResult]) -> list[dict[str, Any]]:
-        """Унікальні оголошення-джерела з усіх RAG-ланцюжків (разом з повним текстом)."""
+        """
+        Унікальні оголошення-джерела з усіх RAG-ланцюжків (разом з повним текстом).
+
+        :param results: Результати RAG-ланцюжків.
+        :return: Список унікальних (за document_id або url) джерел з полями document_id, name, price, url, photo_url, text.
+        """
         seen: dict[str, dict[str, Any]] = {}
         for res in results:
             for s in res.get("sources", []):
@@ -400,7 +545,12 @@ class RealEstateGraph:
         return list(seen.values())
 
     def _full_context(self, state: GraphState) -> str:
-        """Увесь контекст (стан) графа у текстовому вигляді для фінального вузла."""
+        """
+        Увесь контекст (стан) графа у текстовому вигляді для фінального вузла.
+
+        :param state: Поточний стан графа.
+        :return: Текст із запитом, підзапитами, звітом оновлення даних, історією оцінок, відповідями та оголошеннями.
+        """
         sources = self._collect_sources(state.get("sub_results", []))
         docs = "\n\n---\n".join(
             f"[document_id={s['document_id']}] {s.get('name')} • {s.get('price')} грн\n"
@@ -421,6 +571,11 @@ class RealEstateGraph:
         )
 
     def _build_refine_subgraph(self):
+        """
+        Будує підграф уточнення: паралельні rag_chain -> evaluate -> (clarify -> rag_chain)* -> END.
+
+        :return: Скомпільований підграф уточнення.
+        """
         sub = StateGraph(GraphState)
         sub.add_node("rag_chain", _logged("rag_chain", self.rag_chain))
         sub.add_node("evaluate", _logged("evaluate", self.evaluate))
@@ -432,6 +587,11 @@ class RealEstateGraph:
         return sub.compile()
 
     def _build(self):
+        """
+        Будує основний граф: decompose -> fetch_data -> refine -> final_answer -> hallucination_check.
+
+        :return: Скомпільований основний граф.
+        """
         graph = StateGraph(GraphState)
         graph.add_node("fetch_data", _logged("fetch_data", self.fetch_data))
         graph.add_node("decompose", _logged("decompose", self.decompose))
@@ -452,6 +612,15 @@ class RealEstateGraph:
         self, query: str, fetch_fresh: bool = True,
         min_score: int | None = None, max_iterations: int | None = None,
     ) -> GraphState:
+        """
+        Запускає граф для запиту користувача.
+
+        :param query: Запит користувача.
+        :param fetch_fresh: Чи довантажувати свіжі оголошення з OLX перед пошуком.
+        :param min_score: Поріг оцінки повноти для цього запуску; якщо None — значення з конструктора.
+        :param max_iterations: Максимум ітерацій уточнення для цього запуску; якщо None — значення з конструктора.
+        :return: Фінальний стан графа (зокрема ``final_answer``, ``sub_results``, ``hallucination_check``).
+        """
         initial: GraphState = {"user_query": query, "fetch_fresh": fetch_fresh, "sub_results": [], "score_history": [],
             "hallucination_retries": 0, "answer_versions": [],
         }

@@ -1,3 +1,8 @@
+"""Точка входу FastAPI-застосунку AI-агента з нерухомості.
+
+Створює застосунок ``app``, монтує статичні файли фронтенду за шляхом ``/frontend``, підключає
+роутер з ендпоінтами API та за прямого запуску стартує сервер uvicorn на ``127.0.0.1:8000``.
+"""
 from pathlib import Path
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles

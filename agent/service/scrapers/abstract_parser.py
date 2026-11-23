@@ -1,3 +1,10 @@
+"""Базовий абстрактний парсер оголошень нерухомості.
+
+Містить клас :class:`AbstractParser`, що реалізує спільну логіку двоступеневого парсингу
+(сторінка пошуку → сторінки оголошень), HTTP-сесію через curl_cffi та збереження сирих HTML на диск,
+а також константу ``RAW_DATA_DIR`` — типову директорію для збережених HTML-файлів.
+"""
+
 from abc import ABC, abstractmethod
 from dataclasses import replace
 import hashlib
@@ -15,7 +22,14 @@ RAW_DATA_DIR = Path(__file__).resolve().parent.parent.parent.parent / "data" / "
 
 
 class AbstractParser(ABC):
-    """Абстрактний базовий клас для двоступеневого парсингу нерухомості зі збереженням сирих HTML на диск."""
+    """Абстрактний базовий клас для двоступеневого парсингу нерухомості зі збереженням сирих HTML на диск.
+
+    Етап 1 — завантаження сторінок пошуку та витягування посилань на оголошення;
+    етап 2 — завантаження кожного оголошення, збереження HTML на диск і парсинг у :class:`Home`.
+    Підкласи реалізують специфіку конкретного сервісу (OLX, DOM.RIA тощо).
+
+    :cvar base_url: Базовий URL сайту; використовується для розігріву сесії та як Referer.
+    """
 
     base_url: str = ""
 
@@ -24,6 +38,16 @@ class AbstractParser(ABC):
         delay: float = 1.0, headers: dict[str, str] | None = None,
         session: requests.Session | None = None, raw_dir: Path | None = None,
     ) -> None:
+        """Ініціалізує HTTP-сесію з браузерними заголовками та директорію для сирих HTML.
+
+        :param timeout: Тайм-аут HTTP-запитів у секундах.
+        :param max_pages: Максимальна кількість сторінок пошуку для обходу.
+        :param max_items: Максимальна кількість оголошень для збору; ``None`` — без обмеження.
+        :param delay: Затримка в секундах перед завантаженням кожного оголошення.
+        :param headers: Додаткові HTTP-заголовки, що доповнюють/перевизначають типові.
+        :param session: Готова сесія curl_cffi; якщо не задано, створюється нова з імітацією Chrome.
+        :param raw_dir: Директорія для збереження HTML-файлів; за замовчуванням ``RAW_DATA_DIR``.
+        """
         self.timeout = timeout
         self.max_pages = max_pages
         self.max_items = max_items
@@ -54,7 +78,14 @@ class AbstractParser(ABC):
         )
 
     def _fetch_page(self, url: str, referer: str | None = None) -> str:
-        """Завантажує HTML-код сторінки через сесію зі збереженням cookies та Referer."""
+        """Завантажує HTML-код сторінки через сесію зі збереженням cookies та Referer.
+
+        :param url: Адреса сторінки для завантаження.
+        :param referer: Значення заголовка Referer; якщо ``None``, заголовок не передається.
+        :return: HTML-вміст сторінки.
+        :raises curl_cffi.requests.exceptions.HTTPError: Якщо сервер повернув помилковий HTTP-статус
+            (через ``raise_for_status``).
+        """
         logger.info("[%s._fetch_page | Крок 1] GET-запит до URL: %s", self.__class__.__name__, url)
         req_headers = {"Referer": referer} if referer else {}
         response = self.session.get(url, headers=req_headers, timeout=self.timeout)
@@ -66,7 +97,14 @@ class AbstractParser(ABC):
         return response.text
 
     def _save_raw_html_to_disk(self, url: str, html_content: str) -> str:
-        """Зберігає оригінальний завантажений HTML-файл оголошення на диск."""
+        """Зберігає оригінальний завантажений HTML-файл оголошення на диск.
+
+        Ім'я файлу формується зі slug останнього сегмента URL та короткого MD5-хешу URL.
+
+        :param url: URL оголошення, з якого формується ім'я файлу.
+        :param html_content: HTML-вміст сторінки для збереження.
+        :return: Шлях до збереженого файлу.
+        """
         slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", url.rstrip("/").split("/")[-1].replace(".html", ""))
         url_hash = hashlib.md5(url.encode("utf-8")).hexdigest()[:8]
         filename = f"{slug}_{url_hash}.html" if slug else f"ad_{url_hash}.html"
@@ -76,7 +114,12 @@ class AbstractParser(ABC):
         return str(file_path)
 
     def read_and_parse_from_disk(self, file_path: str | Path, url: str = "") -> Home:
-        """Читає збережений на диску оригінальний HTML-файл та витягує з нього структурований об'єкт і текст."""
+        """Читає збережений на диску оригінальний HTML-файл та витягує з нього структурований об'єкт і текст.
+
+        :param file_path: Шлях до збереженого HTML-файлу.
+        :param url: URL оголошення, що записується в об'єкт :class:`Home`.
+        :return: Об'єкт :class:`Home` із заповненим полем ``raw_file_path``.
+        """
         path_obj = Path(file_path)
         logger.info("[%s.read_and_parse_from_disk | Крок 1] Читання вмісту файлу з диска: %s", self.__class__.__name__, path_obj)
         detail_html = path_obj.read_text(encoding="utf-8")
@@ -85,21 +128,50 @@ class AbstractParser(ABC):
 
     @abstractmethod
     def _build_search_url(self, city: str, price_from: int, price_to: int, page: int = 1, **filters: Any) -> str:
-        """Формує URL сторінки пошуку з фільтрами для конкретного сервісу (OLX, DOM.RIA тощо)."""
+        """Формує URL сторінки пошуку з фільтрами для конкретного сервісу (OLX, DOM.RIA тощо).
+
+        :param city: Назва міста.
+        :param price_from: Мінімальна ціна.
+        :param price_to: Максимальна ціна.
+        :param page: Номер сторінки результатів пошуку (починаючи з 1).
+        :param filters: Додаткові фільтри пошуку (кімнати, площа, поверх тощо).
+        :return: Повний URL сторінки пошуку.
+        """
         pass
 
     @abstractmethod
     def _parse_listing_urls(self, search_html: str) -> list[str]:
-        """Етап 1: Витягує список посилань на окремі квартири зі сторінки каталогу."""
+        """Етап 1: Витягує список посилань на окремі квартири зі сторінки каталогу.
+
+        :param search_html: HTML-вміст сторінки пошуку.
+        :return: Список абсолютних URL оголошень.
+        """
         pass
 
     @abstractmethod
     def _parse_home_detail(self, detail_html: str, url: str) -> Home:
-        """Етап 2: Парсить сторінку конкретної квартири та повертає об'єкт Home."""
+        """Етап 2: Парсить сторінку конкретної квартири та повертає об'єкт Home.
+
+        :param detail_html: HTML-вміст сторінки оголошення.
+        :param url: URL оголошення.
+        :return: Заповнений об'єкт :class:`Home`.
+        """
         pass
 
     def get(self, city: str, price_from: int = 0, price_to: int = 100000, **filters: Any) -> list[Home]:
-        """Отримує список квартир, зберігає оригінальні HTML на диск, читає їх та витягує повну інформацію."""
+        """Отримує список квартир, зберігає оригінальні HTML на диск, читає їх та витягує повну інформацію.
+
+        Спочатку за потреби розігріває сесію (cookies з головної сторінки), потім обходить до ``max_pages``
+        сторінок пошуку й завантажує кожне оголошення. Помилки окремих оголошень логуються й пропускаються;
+        збір зупиняється при досягненні ``max_items``.
+
+        :param city: Назва міста.
+        :param price_from: Мінімальна ціна.
+        :param price_to: Максимальна ціна.
+        :param filters: Додаткові фільтри пошуку, що передаються в :meth:`_build_search_url`.
+        :return: Список зібраних об'єктів :class:`Home`.
+        :raises curl_cffi.requests.exceptions.HTTPError: Якщо сторінка пошуку повернула помилковий HTTP-статус.
+        """
         cls_name = self.__class__.__name__
         logger.info(
             "[%s.get | Крок 1] Старт парсингу (місто=%s, ціна=%d..%d, фільтри=%s)",
@@ -165,7 +237,17 @@ class AbstractParser(ABC):
         self.session.close()
 
     def __enter__(self) -> "AbstractParser":
+        """Вхід у контекстний менеджер.
+
+        :return: Поточний екземпляр парсера.
+        """
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        """Вихід із контекстного менеджера із закриттям HTTP-сесії.
+
+        :param exc_type: Тип винятку, що виник у блоці ``with``, або ``None``.
+        :param exc_val: Екземпляр винятку або ``None``.
+        :param exc_tb: Traceback винятку або ``None``.
+        """
         self.close()
