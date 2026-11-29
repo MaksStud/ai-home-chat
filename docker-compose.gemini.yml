@@ -1,0 +1,74 @@
+# Генератор і суддя — Gemini (ключ GOOGLE_API_KEY у .env), Ollama лише для векторів.
+# Запуск: docker compose -f docker-compose.gemini.yml up
+services:
+  mongodb:
+    image: mongodb/mongodb-atlas-local:latest
+    container_name: laba1_mongodb
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongodb_data:/data/db
+      # atlas-local зберігає keyfile у /data/configdb — без тому він губиться після перезапуску
+      - mongodb_config:/data/configdb
+    restart: unless-stopped
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: laba1_ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  ollama-pull:
+    image: ollama/ollama:latest
+    container_name: laba1_ollama_pull
+    environment:
+      - OLLAMA_HOST=http://ollama:11434
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - ollama pull nomic-embed-text
+    depends_on:
+      ollama:
+        condition: service_healthy
+    restart: "no"
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: laba1_app
+    ports:
+      - "8000:8000"
+    environment:
+      - MONGO_URI=mongodb://mongodb:27017/?directConnection=true
+      - OLLAMA_BASE_URL=http://ollama:11434
+      - LLM_PROVIDER=gemini
+      - JUDGE_PROVIDER=gemini
+      - GOOGLE_API_KEY=${GOOGLE_API_KEY:?додайте GOOGLE_API_KEY у файл .env}
+      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-3.5-flash-lite}
+      # Суддя має бути іншою моделлю, ніж генератор
+      - GEMINI_JUDGE_MODEL=${GEMINI_JUDGE_MODEL:-gemini-3.1-flash-lite}
+      - GRAPH_MIN_SCORE=75
+      - GRAPH_MAX_ITERATIONS=3
+      - HALLUCINATION_MAX_RETRIES=1
+    volumes:
+      - ./data:/app/data
+    depends_on:
+      mongodb:
+        condition: service_started
+      ollama-pull:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+volumes:
+  mongodb_data:
+  mongodb_config:
+  ollama_data:
+    name: ollama
