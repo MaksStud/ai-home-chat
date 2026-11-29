@@ -1,11 +1,13 @@
 # AI Real Estate Agent
 
+[Українська версія](README.uk.md)
+
 An AI agent for finding apartment rentals in different cities. It collects listings from connected sites (currently OLX), stores them in MongoDB with a vector index, and answers natural-language queries (RAG + LangGraph).
 
 ## Features
 
-- **Chat agent** (`POST /ask`) — a LangChain agent with tools: searches for fresh listings on connected sites and among those stored in the database.
-- **LangGraph pipeline** (`POST /graph/ask`) — splits the query into sub-queries, fetches fresh data, runs parallel RAG chains, has a judge score the answer and refines it in a loop, and checks for hallucinations.
+- **LangGraph pipeline** (`POST /graph/ask`) — the main path: the web interface chat sends every message here. It splits the query into sub-queries, fetches fresh data, runs parallel RAG chains, has a judge score the answer and refines it in a loop, and checks for hallucinations.
+- **Tool-calling agent** (`POST /ask`) — a simpler LangChain agent with tools that searches for fresh listings on connected sites and among those stored in the database. Not used by the web interface; available via the API only.
 - **Vector search** (`POST /vector-search`) — semantic search over listings.
 - **Web interface** — page at `/` (`frontend/`).
 - Every graph run is saved to MongoDB.
@@ -78,9 +80,9 @@ All endpoints except `GET /` are `POST`.
 
 | Endpoint | Purpose |
 |---|---|
-| `/ask` | Chat with the agent (`query`) |
-| `/reset` | Clear the chat history |
+| `/graph/ask` | Main chat path, used by the web interface (`query`, `fetch_fresh`, `min_score`, `max_iterations`) |
+| `/ask` | Simple tool-calling agent, API only (`query`) |
+| `/reset` | Clear the `/ask` agent's chat history |
 | `/vector-search` | Vector search (`query`, `top_k`) |
-| `/graph/ask` | Query via the graph (`query`, `fetch_fresh`, `min_score`, `max_iterations`) |
 
 Interactive docs: http://localhost:8000/docs.
