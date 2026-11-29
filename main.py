@@ -1,13 +1,15 @@
-from pathlib import Path
+import logging
+
+import uvicorn
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
-import uvicorn
 
 from backend.router import router
+from core.constants import FRONTEND_DIR
 
-app = FastAPI(title="AI Real Estate Agent")
+logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(message)s", datefmt="%H:%M:%S")
 
-FRONTEND_DIR = Path(__file__).resolve().parent / "frontend"
+app: FastAPI = FastAPI(title="AI Real Estate Agent")
 app.mount("/frontend", StaticFiles(directory=FRONTEND_DIR), name="frontend")
 app.include_router(router)
 

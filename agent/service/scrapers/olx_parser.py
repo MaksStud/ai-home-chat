@@ -1,311 +1,260 @@
-import json
+import hashlib
 import logging
 import re
-from typing import Any
+import time
+from pathlib import Path
+from types import TracebackType
+from typing import Any, Callable
 from urllib.parse import quote, urlencode, urljoin
+
 from bs4 import BeautifulSoup
+from curl_cffi import requests
 
 from agent.models.home import Home
-from agent.service.scrapers.abstract_parser import AbstractParser
+from core.constants import (
+    ACCEPT_LANGUAGE, CITY_SLUGS, DEFAULT_MAX_ITEMS, FETCH_DELAY_SECONDS, FETCH_TIMEOUT_SECONDS, OLX_BASE_URL,
+    OLX_CATEGORY_PATH, OLX_NOTHING_FOUND_TEXT, OLX_RANGE_FILTERS, PETS_VALUES, RAW_HTML_DIR, ROOMS_SLUGS,
+)
 
-logger = logging.getLogger(__name__)
+logger: logging.Logger = logging.getLogger(__name__)
 
 
-class OlxParser(AbstractParser):
-    """Парсер оголошень довгострокової оренди квартир з OLX.ua."""
+def extract_number(text: str) -> int | float:
+    """Бере перше число з рядка, ігноруючи роздільники розрядів.
 
-    base_url: str = "https://www.olx.ua"
+    :param text: Рядок на кшталт ``"12 500 грн"`` або ``"45,5 м²"``.
+    :returns: Число як ``int``, якщо воно ціле, інакше ``float``; ``0``, якщо числа немає.
+    """
+    cleaned = text.replace("\xa0", "").replace(" ", "").replace(",", ".")
+    match = re.search(r"\d+(?:\.\d+)?", cleaned)
+    if not match:
+        return 0
 
-    CITY_SLUGS: dict[str, str] = {
-        "львів": "lvov",
-        "lviv": "lvov",
-        "lvov": "lvov",
-        "київ": "kiev",
-        "kyiv": "kiev",
-        "kiev": "kiev",
-        "одеса": "odessa",
-        "odesa": "odessa",
-        "odessa": "odessa",
-        "харків": "kharkov",
-        "kharkiv": "kharkov",
-        "дніпро": "dnepr",
-        "dnipro": "dnepr",
-        "вінниця": "vinnitsa",
-        "івано-франківськ": "ivano-frankovsk",
-        "тернопіль": "ternopol",
-        "ужгород": "uzhgorod",
-        "луцьк": "lutsk",
-        "рівне": "rovno",
-        "чернівці": "chernovtsy",
-        "хмельницький": "khmelnitskiy",
-        "полтава": "poltava",
-        "житомир": "zhitomir",
-        "черкаси": "cherkassy",
-    }
+    value = float(match.group(0))
+    return int(value) if value.is_integer() else value
 
-    ROOMS_MAP: dict[int, str] = {
-        1: "odnokomnatnye",
-        2: "dvuhkomnatnye",
-        3: "trehkomnatnye",
-        4: "chetyrehkomnatnye",
-        5: "pyatikomnatnye",
-    }
 
-    def __init__(
-        self, category_path: str = "/d/uk/nedvizhimost/kvartiry/dolgosrochnaya-arenda-kvartir",
-        currency: str = "UAH", **kwargs: Any,
+def _is_not_no(value: str) -> bool:
+    return not any(word in value.lower() for word in ("ні", "нет"))
+
+
+# Parameter label prefix -> (Home field, value converter). Order matters: "поверховість" must precede "поверх".
+PARAMETER_FIELDS: dict[str, tuple[str, Callable[[str], Any]]] = {
+    "загальна площа": ("area", extract_number),
+    "площа кухні": ("kitchen_area", extract_number),
+    "кількість кімнат": ("rooms", lambda v: int(extract_number(v))),
+    "поверховість": ("total_floors", lambda v: int(extract_number(v))),
+    "поверх": ("floor", lambda v: int(extract_number(v))),
+    "тип будинку": ("building_type", str),
+    "тип стін": ("wall_type", str),
+    "опалення": ("heating", str),
+    "планування": ("layout", str),
+    "санвузол": ("bathroom", str),
+    "cанвузол": ("bathroom", str),  # OLX sometimes serves a Latin "c"
+    "домашні улюбленці": ("pets_allowed", _is_not_no),
+}
+
+
+class OlxParser:
+    """Збирає оголошення про оренду з OLX.ua: сторінка пошуку -> сторінки оголошень -> об'єкти :class:`Home`."""
+
+    def __init__(self, max_items: int = DEFAULT_MAX_ITEMS, raw_dir: Path = RAW_HTML_DIR) -> None:
+        """Відкриває HTTP-сесію з імітацією Chrome.
+
+        :param max_items: Максимальна кількість оголошень для збору.
+        :param raw_dir: Директорія, куди зберігаються оригінальні HTML-файли оголошень.
+        """
+        self.max_items = max_items
+        self.raw_dir = raw_dir
+        self.session = requests.Session(impersonate="chrome")
+        self.session.headers.update({"Accept-Language": ACCEPT_LANGUAGE})
+
+    def __enter__(self) -> "OlxParser":
+        return self
+
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: TracebackType | None,
     ) -> None:
-        super().__init__(**kwargs)
-        self.category_path = category_path.rstrip("/")
-        self.currency = currency
+        self.session.close()
 
-    def _resolve_city_slug(self, city: str) -> str:
-        clean_city = city.strip().lower()
-        return self.CITY_SLUGS.get(clean_city, clean_city)
+    def search(self, city: str, price_from: int, price_to: int, filters: dict[str, Any]) -> list[Home]:
+        """Знаходить оголошення, зберігає їхній HTML на диск і парсить їх.
 
-    def _build_search_url(self, city: str, price_from: int, price_to: int, page: int = 1, **filters: Any) -> str:
-        city_slug = self._resolve_city_slug(city)
-        params: dict[str, str | int | float] = {"currency": self.currency}
+        Оголошення, які не вдалося завантажити чи розібрати, логуються й пропускаються.
 
+        :param city: Назва міста українською або англійською.
+        :param price_from: Мінімальна ціна; ігнорується, якщо не більша за 0.
+        :param price_to: Максимальна ціна; ігнорується, якщо не більша за 0.
+        :param filters: Додаткові фільтри, див. :meth:`build_search_url`.
+        :returns: Розібрані оголошення, не більше ``max_items``.
+        """
+        if not self.session.cookies:
+            self._fetch(OLX_BASE_URL)
+
+        search_url = self.build_search_url(city, price_from, price_to, filters)
+        homes: list[Home] = []
+
+        for url in self.parse_listing_urls(self._fetch(search_url)):
+            if len(homes) >= self.max_items:
+                break
+
+            try:
+                time.sleep(FETCH_DELAY_SECONDS)
+                html = self._fetch(url, referer=search_url)
+                homes.append(self.parse_home(html, url, self._save_html(url, html)))
+            except Exception as exc:
+                logger.error("Skipping %s: %s", url, exc)
+
+        return homes
+
+    def build_search_url(self, city: str, price_from: int, price_to: int, filters: dict[str, Any]) -> str:
+        """Формує URL пошуку на OLX.
+
+        :param city: Назва міста українською або англійською.
+        :param price_from: Мінімальна ціна; ігнорується, якщо не більша за 0.
+        :param price_to: Максимальна ціна; ігнорується, якщо не більша за 0.
+        :param filters: Необов'язкові ``rooms`` (число або список), ``area_from``, ``area_to``, ``kitchen_area_from``,
+            ``floor_from``, ``floor_to``, ``no_commission``, ``only_owner``, ``pets_allowed`` та текстові
+            фільтри ``district``, ``street``, ``search_query``.
+        :returns: Повний URL сторінки пошуку.
+        """
+        params: dict[str, Any] = {"currency": "UAH"}
         if price_from > 0:
             params["search[filter_float_price:from]"] = price_from
         if price_to > 0:
             params["search[filter_float_price:to]"] = price_to
 
-        # Кількість кімнат (1..5, одне число або список)
-        rooms = filters.get("rooms")
-        if rooms:
-            rooms_list = [rooms] if isinstance(rooms, int) else list(rooms)
-            for idx, r in enumerate(rooms_list):
-                room_slug = self.ROOMS_MAP.get(int(r))
-                if room_slug:
-                    params[f"search[filter_enum_number_of_rooms_string][{idx}]"] = room_slug
+        rooms = filters.get("rooms") or []
+        for index, room in enumerate([rooms] if isinstance(rooms, int) else rooms):
+            if int(room) in ROOMS_SLUGS:
+                params[f"search[filter_enum_number_of_rooms_string][{index}]"] = ROOMS_SLUGS[int(room)]
 
-        # Загальна площа та площа кухні (м²)
-        if filters.get("area_from"):
-            params["search[filter_float_total_area:from]"] = filters["area_from"]
-        if filters.get("area_to"):
-            params["search[filter_float_total_area:to]"] = filters["area_to"]
-        if filters.get("kitchen_area_from"):
-            params["search[filter_float_kitchen_area:from]"] = filters["kitchen_area_from"]
+        for name, param in OLX_RANGE_FILTERS.items():
+            if filters.get(name):
+                params[param] = filters[name]
 
-        # Поверх та поверховість будинку
-        if filters.get("floor_from"):
-            params["search[filter_float_floor:from]"] = filters["floor_from"]
-        if filters.get("floor_to"):
-            params["search[filter_float_floor:to]"] = filters["floor_to"]
-        if filters.get("total_floors_from"):
-            params["search[filter_float_total_floors:from]"] = filters["total_floors_from"]
-        if filters.get("total_floors_to"):
-            params["search[filter_float_total_floors:to]"] = filters["total_floors_to"]
-
-        # Без комісії та тільки від власника
         if filters.get("no_commission"):
             params["search[filter_bool_commission]"] = 1
         if filters.get("only_owner"):
             params["search[private_business]"] = "private"
-
-        # Дозволено з тваринами
         if filters.get("pets_allowed"):
-            for idx, pet_val in enumerate(["yes_cat", "yes_small_dog", "yes_medium_dog", "yes_other"]):
-                params[f"search[filter_enum_pets][{idx}]"] = pet_val
+            for index, value in enumerate(PETS_VALUES):
+                params[f"search[filter_enum_pets][{index}]"] = value
 
-        if page > 1:
-            params["page"] = page
+        text_parts = [str(filters[key]).strip() for key in ("district", "street", "search_query") if filters.get(key)]
+        text_segment = f"q-{quote('-'.join(text_parts).replace(' ', '-'))}/" if text_parts else ""
 
-        # Формування текстового пошуку в URL (/q-.../) для району, вулиці, ЖК або ключових слів
-        query_parts: list[str] = []
-        for key in ("district", "street", "search_query"):
-            val = filters.get(key)
-            if val and str(val).strip():
-                query_parts.append(str(val).strip())
+        city_slug = CITY_SLUGS.get(city.strip().lower(), city.strip().lower())
+        return f"{OLX_BASE_URL}{OLX_CATEGORY_PATH}/{city_slug}/{text_segment}?{urlencode(params)}"
 
-        q_segment = ""
-        if query_parts:
-            clean_q = "-".join(query_parts).replace(" ", "-")
-            q_segment = f"q-{quote(clean_q)}/"
+    def parse_listing_urls(self, search_html: str) -> list[str]:
+        """Витягує посилання на оголошення зі сторінки пошуку.
 
-        query = urlencode(params)
-        final_url = f"{self.base_url}{self.category_path}/{city_slug}/{q_segment}?{query}"
-        logger.info("[OlxParser._build_search_url | Крок 1] Сформовано пошуковий URL: %s", final_url)
-        return final_url
+        Коли OLX нічого не знаходить, він заповнює сторінку сторонніми рекомендаціями, тому їх ігноруємо.
 
-    def _parse_listing_urls(self, search_html: str) -> list[str]:
+        :param search_html: HTML сторінки пошуку.
+        :returns: Унікальні абсолютні URL оголошень без query-параметрів.
+        """
         soup = BeautifulSoup(search_html, "lxml")
-        urls: list[str] = []
+        if OLX_NOTHING_FOUND_TEXT in soup.get_text(" ", strip=True):
+            return []
 
-        for card in soup.select('[data-cy="l-card"]'):
-            link_tag = card.find("a", href=True)
-            if not link_tag:
-                continue
-            href = link_tag["href"].split("?")[0]
-            if "/obyavlenie/" in href:
-                full_url = urljoin(self.base_url, href)
-                if full_url not in urls:
-                    urls.append(full_url)
+        grids = soup.select('[data-testid="listing-grid"]')
+        scope = grids[0] if grids else soup
+
+        urls: list[str] = []
+        for card in scope.select('[data-cy="l-card"]'):
+            link = card.find("a", href=True)
+            href = link["href"].split("?")[0] if link else ""
+            url = urljoin(OLX_BASE_URL, href)
+            if "/obyavlenie/" in href and url not in urls:
+                urls.append(url)
 
         return urls
 
-    @staticmethod
-    def _extract_number(text: str) -> int | float:
-        """Витягує перше число (ціле або дробове) з рядка, ігноруючи пробіли між розрядами."""
-        cleaned = text.replace("\xa0", "").replace(" ", "").replace(",", ".")
-        match = re.search(r"\d+(?:\.\d+)?", cleaned)
-        if not match:
-            return 0
-        val = float(match.group(0))
-        return int(val) if val.is_integer() else val
+    def parse_home(self, html: str, url: str, raw_file_path: str | None = None) -> Home:
+        """Парсить сторінку оголошення.
 
-    def _parse_home_detail(self, detail_html: str, url: str) -> Home:
-        soup = BeautifulSoup(detail_html, "lxml")
-
-        # 1. Назва оголошення
-        title_el = soup.find(attrs={"data-testid": "offer_title"})
-        name = title_el.get_text(strip=True) if title_el else ""
-
-        # 2. Ціна та валюта
-        price: int | float = 0
-        currency = "UAH"
-        price_el = soup.find(attrs={"data-testid": "ad-price-container"})
-        if price_el:
-            price_text = price_el.get_text(" ", strip=True)
-            price = self._extract_number(price_text)
-            if "$" in price_text:
-                currency = "$"
-            elif "€" in price_text:
-                currency = "€"
-            elif "грн" in price_text.lower():
-                currency = "UAH"
-
-        # 3. Місто та район із хлібних крихт (breadcrumbs)
-        city = ""
-        district = ""
-        breadcrumbs = soup.select('[data-testid="breadcrumbs"] li')
-        for crumb in breadcrumbs:
-            text = crumb.get_text(strip=True)
-            if " - " in text:
-                part = text.split(" - ")[-1].strip()
-                if "область" in part.lower():
-                    continue
-                if not city:
-                    city = part
-                else:
-                    district = part
-
-        # Резервне витягнення з JSON-LD, якщо чогось бракує
-        ld_script = soup.find("script", attrs={"type": "application/ld+json"})
-        if ld_script and ld_script.string:
-            try:
-                ld_data = json.loads(ld_script.string)
-                if not name:
-                    name = ld_data.get("name", "")
-                offers = ld_data.get("offers", {})
-                if not district:
-                    district = offers.get("areaServed", {}).get("name", "")
-            except json.JSONDecodeError:
-                pass
-
-        # 4. Головне фото
-        photo_url = ""
-        photo_el = soup.select_one('[data-testid="ad-photo"] img')
-        if photo_el and photo_el.get("src"):
-            photo_url = photo_el["src"]
-        else:
-            og_img = soup.find("meta", attrs={"property": "og:image"})
-            if og_img and og_img.get("content"):
-                photo_url = og_img["content"]
-
-        # 5. Опис
-        desc_el = soup.find(attrs={"data-testid": "ad_description"})
-        description = None
-        if desc_el:
-            raw_desc = desc_el.get_text("\n", strip=True)
-            description = re.sub(r"^Опис\s*\n?", "", raw_desc).strip()
-
-        # 6. Параметри квартири (data-testid="ad-parameters-container")
-        area: int | float = 0
-        kitchen_area: int | float | None = None
-        rooms: int = 0
-        floor: int = 0
-        total_floors: int = 0
-        building_type: str | None = None
-        wall_type: str | None = None
-        heating: str | None = None
-        layout: str | None = None
-        bathroom: str | None = None
-        pets_allowed: bool | None = None
-        no_commission: bool = False
-        is_owner: bool = True
-
-        params_container = soup.find(attrs={"data-testid": "ad-parameters-container"})
-        if params_container:
-            for p in params_container.find_all("p"):
-                param_text = p.get_text(strip=True)
-                lower_text = param_text.lower()
-
-                if lower_text == "без комісії":
-                    no_commission = True
-                    continue
-                if lower_text == "бізнес":
-                    is_owner = False
-                    continue
-                if lower_text in ("приватна особа", "власник"):
-                    is_owner = True
-                    continue
-
-                if ":" not in param_text:
-                    continue
-
-                key, val = [part.strip() for part in param_text.split(":", 1)]
-                key_lower = key.lower()
-
-                if "загальна площа" in key_lower:
-                    area = self._extract_number(val)
-                elif "площа кухні" in key_lower:
-                    kitchen_area = self._extract_number(val)
-                elif "кількість кімнат" in key_lower:
-                    rooms = int(self._extract_number(val))
-                elif key_lower == "поверх":
-                    floor = int(self._extract_number(val))
-                elif "поверховість" in key_lower:
-                    total_floors = int(self._extract_number(val))
-                elif "тип будинку" in key_lower:
-                    building_type = val
-                elif "тип стін" in key_lower:
-                    wall_type = val
-                elif "опалення" in key_lower:
-                    heating = val
-                elif "планування" in key_lower:
-                    layout = val
-                elif "санвузол" in key_lower or "cанвузол" in key_lower:
-                    bathroom = val
-                elif "домашні улюбленці" in key_lower:
-                    pets_allowed = not ("ні" in val.lower() or "нет" in val.lower())
-
-        # Якщо в описі явно вказано "Власник", уточнюємо прапорець is_owner
-        if "власник" in name.lower() or (description and "власник" in description.lower()[:50]):
-            is_owner = True
+        :param html: HTML сторінки оголошення.
+        :param url: URL оголошення.
+        :param raw_file_path: Куди збережено оригінальний HTML, якщо збережено.
+        :returns: Розібране оголошення.
+        """
+        soup = BeautifulSoup(html, "lxml")
+        name = self._text(soup, "offer_title")
+        price_text = self._text(soup, "ad-price-container")
+        city, district = self._parse_location(soup)
+        description = re.sub(r"^Опис\s*\n?", "", self._text(soup, "ad_description", "\n")).strip() or None
+        texts = self._parameter_texts(soup)
+        flags = {text.lower() for text in texts}
 
         return Home(
             name=name,
             city=city,
             district=district,
-            price=price,
-            photo_ulr=photo_url,
-            area=area,
-            rooms=rooms,
-            floor=floor,
-            total_floors=total_floors,
+            price=extract_number(price_text),
+            currency="$" if "$" in price_text else "€" if "€" in price_text else "UAH",
+            photo_ulr=self._parse_photo(soup),
             url=url,
-            currency=currency,
-            kitchen_area=kitchen_area,
-            building_type=building_type,
-            wall_type=wall_type,
-            heating=heating,
-            layout=layout,
-            bathroom=bathroom,
-            pets_allowed=pets_allowed,
-            no_commission=no_commission,
-            is_owner=is_owner,
             description=description,
+            raw_file_path=raw_file_path,
+            is_owner="бізнес" not in flags or "власник" in f"{name} {(description or '')[:50]}".lower(),
+            no_commission="без комісії" in flags,
+            **self._parse_parameters(texts),
         )
+
+    def _fetch(self, url: str, referer: str = OLX_BASE_URL) -> str:
+        response = self.session.get(url, headers={"Referer": referer}, timeout=FETCH_TIMEOUT_SECONDS)
+        response.raise_for_status()
+        return response.text
+
+    def _save_html(self, url: str, html: str) -> str:
+        slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", url.rstrip("/").split("/")[-1].replace(".html", ""))
+        url_hash = hashlib.md5(url.encode("utf-8")).hexdigest()[:8]
+        path = self.raw_dir / f"{slug or 'ad'}_{url_hash}.html"
+
+        self.raw_dir.mkdir(parents=True, exist_ok=True)
+        path.write_text(html, encoding="utf-8")
+        return str(path)
+
+    @staticmethod
+    def _text(soup: BeautifulSoup, test_id: str, separator: str = " ") -> str:
+        element = soup.find(attrs={"data-testid": test_id})
+        return element.get_text(separator, strip=True) if element else ""
+
+    @staticmethod
+    def _parse_location(soup: BeautifulSoup) -> tuple[str, str]:
+        places = [
+            crumb.get_text(strip=True).split(" - ")[-1].strip()
+            for crumb in soup.select('[data-testid="breadcrumbs"] li')
+            if " - " in crumb.get_text(strip=True)
+        ]
+        places = [place for place in places if "область" not in place.lower()]
+        return (places[0] if places else ""), (places[-1] if len(places) > 1 else "")
+
+    @staticmethod
+    def _parse_photo(soup: BeautifulSoup) -> str:
+        photo = soup.select_one('[data-testid="ad-photo"] img')
+        if photo and photo.get("src"):
+            return photo["src"]
+
+        og_image = soup.find("meta", attrs={"property": "og:image"})
+        return og_image.get("content", "") if og_image else ""
+
+    @staticmethod
+    def _parameter_texts(soup: BeautifulSoup) -> list[str]:
+        container = soup.find(attrs={"data-testid": "ad-parameters-container"})
+        paragraphs = container.find_all("p") if container else []
+        return [paragraph.get_text(strip=True) for paragraph in paragraphs]
+
+    @staticmethod
+    def _parse_parameters(texts: list[str]) -> dict[str, Any]:
+        parameters: dict[str, Any] = {}
+        for text in texts:
+            label, _, value = text.partition(":")
+            for prefix, (field, convert) in PARAMETER_FIELDS.items():
+                if value and label.strip().lower().startswith(prefix):
+                    parameters[field] = convert(value.strip())
+                    break
+
+        return parameters
