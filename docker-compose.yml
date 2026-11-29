@@ -2,6 +2,9 @@ services:
   mongodb:
     image: mongodb/mongodb-atlas-local:latest
     container_name: laba1_mongodb
+    # atlas-local прив'язує replica set до hostname — фіксуємо, щоб дані в томі лишались валідними
+    # після перестворення контейнера (наприклад, при перемиканні між compose-файлами)
+    hostname: mongodb
     ports:
       - "27017:27017"
     volumes:
@@ -76,7 +79,7 @@ services:
       - ./data:/app/data
     depends_on:
       mongodb:
-        condition: service_started
+        condition: service_healthy
       ollama-pull:
         condition: service_completed_successfully
     restart: unless-stopped
