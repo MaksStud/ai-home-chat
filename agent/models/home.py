@@ -1,38 +1,11 @@
-"""Модель даних оголошення про оренду квартири.
-
-Містить незмінний dataclass :class:`Home`, який заповнюють парсери (наприклад, OLX) і який
-зберігається в MongoDB разом із текстовими фрагментами та векторами.
-"""
-
 from dataclasses import dataclass
 
 
 @dataclass(frozen=True)
 class Home:
-    """Незмінне представлення одного оголошення про оренду квартири.
+    """Оголошення про оренду квартири.
 
-    :ivar name: Назва (заголовок) оголошення.
-    :ivar city: Місто, в якому розташована квартира.
-    :ivar district: Район міста.
-    :ivar price: Ціна оренди.
-    :ivar photo_ulr: URL головного фото оголошення (назва поля історично написана як ``photo_ulr``).
-    :ivar area: Загальна площа квартири, м².
-    :ivar rooms: Кількість кімнат.
-    :ivar floor: Поверх, на якому розташована квартира.
-    :ivar total_floors: Загальна кількість поверхів у будинку.
-    :ivar url: Посилання на сторінку оголошення.
-    :ivar currency: Валюта ціни (``UAH``, ``$`` або ``€``).
-    :ivar kitchen_area: Площа кухні, м², або ``None``, якщо не вказано.
-    :ivar building_type: Тип будинку (наприклад, новобудова, хрущовка) або ``None``.
-    :ivar wall_type: Тип стін (цегла, панель тощо) або ``None``.
-    :ivar heating: Тип опалення або ``None``.
-    :ivar layout: Планування квартири або ``None``.
-    :ivar bathroom: Тип санвузла (роздільний, суміщений тощо) або ``None``.
-    :ivar pets_allowed: Чи дозволено проживання з тваринами; ``None``, якщо не вказано.
-    :ivar no_commission: ``True``, якщо оренда без комісії.
-    :ivar is_owner: ``True``, якщо оголошення від власника (приватної особи), ``False`` — від агентства/бізнесу.
-    :ivar description: Повний текстовий опис оголошення або ``None``.
-    :ivar raw_file_path: Шлях до збереженого на диску оригінального HTML-файлу оголошення або ``None``.
+    Поле ``photo_ulr`` зберігає історичне написання, бо його використовують збережені документи.
     """
 
     name: str
@@ -40,12 +13,12 @@ class Home:
     district: str
     price: int | float
     photo_ulr: str
-    area: int | float
-    rooms: int
-    floor: int
-    total_floors: int
-    url: str = ""
+    url: str
     currency: str = "UAH"
+    area: int | float = 0
+    rooms: int = 0
+    floor: int = 0
+    total_floors: int = 0
     kitchen_area: int | float | None = None
     building_type: str | None = None
     wall_type: str | None = None
@@ -59,27 +32,25 @@ class Home:
     raw_file_path: str | None = None
 
     def to_full_text(self) -> str:
-        """Формує повний текстовий вміст оголошення з усіх характеристик та опису.
+        """Подає оголошення звичайним текстом для збереження та векторизації.
 
-        Результат використовується для збереження в БД та векторизації (розбиття на фрагменти й обчислення embeddings).
-
-        :return: Багаторядковий текст з назвою, локацією, ціною, параметрами квартири, посиланнями та описом.
+        :returns: Багаторядковий текст з назвою, локацією, ціною, параметрами, посиланнями та описом.
         """
-        commission_str = "Без комісії" if self.no_commission else "Можлива комісія"
-        owner_str = "Від власника" if self.is_owner else "Агентство / Бізнес"
-        pets_str = "Дозволено з тваринами" if self.pets_allowed else ("Тварини не вказані / заборонені" if self.pets_allowed is None else "Без тварин")
-
-        parts = [
+        commission = "Без комісії" if self.no_commission else "Можлива комісія"
+        owner = "Від власника" if self.is_owner else "Агентство / Бізнес"
+        pets = {True: "Дозволено з тваринами", False: "Без тварин", None: "Не вказано"}[self.pets_allowed]
+        lines = [
             f"Назва: {self.name}",
             f"Місто: {self.city}, Район: {self.district}",
-            f"Ціна: {self.price} {self.currency} ({commission_str}, {owner_str})",
+            f"Ціна: {self.price} {self.currency} ({commission}, {owner})",
             f"Кімнат: {self.rooms}, Площа загальна: {self.area} м², Площа кухні: {self.kitchen_area or 'не вказано'} м²",
             f"Поверх: {self.floor} з {self.total_floors}",
             f"Тип будинку: {self.building_type or 'не вказано'}, Тип стін: {self.wall_type or 'не вказано'}",
-            f"Опалення: {self.heating or 'не вказано'}, Планування: {self.layout or 'не вказано'}, Санвузол: {self.bathroom or 'не вказано'}",
-            f"Домашні улюбленці: {pets_str}",
+            f"Опалення: {self.heating or 'не вказано'}, Планування: {self.layout or 'не вказано'}, "
+            f"Санвузол: {self.bathroom or 'не вказано'}",
+            f"Домашні улюбленці: {pets}",
             f"Посилання на оголошення: {self.url}",
             f"Посилання на фото: {self.photo_ulr}",
             f"Опис:\n{self.description or 'Опис відсутній'}",
         ]
-        return "\n".join(parts)
+        return "\n".join(lines)
