@@ -9,7 +9,7 @@ from core.constants import FRONTEND_DIR
 
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(message)s", datefmt="%H:%M:%S")
 
-app: FastAPI = FastAPI(title="AI Real Estate Agent")
+app: FastAPI = FastAPI(title="Writter Bio Bot")
 app.mount("/frontend", StaticFiles(directory=FRONTEND_DIR), name="frontend")
 app.include_router(router)
 
