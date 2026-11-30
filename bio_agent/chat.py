@@ -1,11 +1,12 @@
 from langchain_core.documents import Document
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_groq import ChatGroq
+from langchain_ollama import ChatOllama
 
-from bio_agent.constants import BIO_TEMPERATURE, SYSTEM_PROMPT
-from bio_agent.settings import bio_settings
-from bio_agent.store import BiographyStore
+
+from constants import BIO_TEMPERATURE, SYSTEM_PROMPT
+from settings import bio_settings
+from store import BiographyStore
 
 
 class BiographyChat:
@@ -17,9 +18,19 @@ class BiographyChat:
         :param store: Сховище, з якого беруться фрагменти біографій.
         """
         self.store = store
-        llm = ChatGroq(model=bio_settings.groq_model, api_key=bio_settings.groq_api_key, temperature=BIO_TEMPERATURE)
-        prompt = ChatPromptTemplate.from_messages([("system", SYSTEM_PROMPT), ("human", "{question}")])
+        llm = ChatOllama(
+            model=bio_settings.ollama_model, 
+            base_url=bio_settings.ollama_base_url, 
+            temperature=BIO_TEMPERATURE, 
+            num_ctx=bio_settings.ollama_num_ctx
+        )
+        self.history = []
+        prompt = ChatPromptTemplate.from_messages(
+            [("system", SYSTEM_PROMPT), ("human", "{question}")])
         self.chain = prompt | llm | StrOutputParser()
+
+    def get_history(self):
+        return ' '.join()
 
     def answer(self, question: str) -> str:
         """Відповідає на питання за знайденими фрагментами біографій.

@@ -7,9 +7,10 @@ from langchain_ollama import OllamaEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pymongo import MongoClient
 
-from bio_agent.constants import BIO_DB_NAME, BIO_TOP_K
-from core.constants import CHUNK_OVERLAP, CHUNK_SIZE, EMBEDDING_MODEL, VECTOR_DIMENSIONS
-from core.settings import settings
+from constants import BIO_DB_NAME, BIO_TOP_K
+from constants import CHUNK_OVERLAP, CHUNK_SIZE, EMBEDDING_MODEL, VECTOR_DIMENSIONS
+from constants import CHUNK_OVERLAP, CHUNK_SIZE, EMBEDDING_MODEL, VECTOR_DIMENSIONS
+from settings import bio_settings
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -19,12 +20,12 @@ class BiographyStore:
 
     def __init__(self) -> None:
         """Підключається до MongoDB та готує векторне сховище."""
-        db = MongoClient(settings.mongo_uri, serverSelectionTimeoutMS=3000)[BIO_DB_NAME]
+        db = MongoClient(bio_settings.mongo_uri, serverSelectionTimeoutMS=3000)[BIO_DB_NAME]
         self.biographies = db["biographies"]
         self.splitter = RecursiveCharacterTextSplitter(chunk_size=CHUNK_SIZE, chunk_overlap=CHUNK_OVERLAP)
         self.chunks = MongoDBAtlasVectorSearch(
             db["biography_chunks"],
-            OllamaEmbeddings(model=EMBEDDING_MODEL, base_url=settings.ollama_base_url),
+            OllamaEmbeddings(model=EMBEDDING_MODEL, base_url=bio_settings.ollama_base_url),
             dimensions=VECTOR_DIMENSIONS,
             auto_create_index=True,
         )
