@@ -6,8 +6,7 @@ from bs4 import BeautifulSoup
 from curl_cffi import requests
 from langchain_core.documents import Document
 
-from bio_agent.constants import BIO_BASE_URL, BIO_ENCODING
-from core.constants import FETCH_DELAY_SECONDS, FETCH_TIMEOUT_SECONDS
+from constants import BIO_BASE_URL, BIO_ENCODING, FETCH_DELAY_SECONDS, FETCH_TIMEOUT_SECONDS
 
 logger: logging.Logger = logging.getLogger(__name__)
 

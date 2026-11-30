@@ -4,8 +4,13 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class BioSettings:
-    groq_api_key: str = os.getenv("GROQ_API_KEY", "")
-    groq_model: str = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+    ollama_base_url: str = "http://localhost:11434"
+    ollama_model: str = "qwen2.5:14b"
+    ollama_judge_model: str = "llama3.1:8b"
+    ollama_num_ctx: int = 8192
+
+    mongo_uri: str = "mongodb://localhost:27017/?directConnection=true"
+
 
 
 bio_settings: BioSettings = BioSettings()
