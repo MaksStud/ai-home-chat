@@ -66,8 +66,12 @@ class RealEstateGraph:
         :param state: Поточний стан графа.
         :returns: ``sub_queries``, ``pending_queries`` і початкова ``iteration``.
         """
-        result = self._ask(self.llm, Decomposition, DECOMPOSE_PROMPT, state["user_query"])
-        queries = self._clean(result.sub_queries if result else [])[:MAX_SUB_QUERIES] or [state["user_query"]]
+        user_query = state["user_query"]
+        result = self._ask(self.llm, Decomposition, DECOMPOSE_PROMPT, user_query)
+
+        raw_queries = result.sub_queries if result else []
+        cleaned_queries = self._clean(raw_queries)
+        queries = cleaned_queries[:MAX_SUB_QUERIES] or [user_query]
         logger.info("Sub-queries: %s", queries)
 
         return {"sub_queries": queries, "pending_queries": queries, "iteration": 1}
