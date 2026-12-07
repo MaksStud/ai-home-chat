@@ -2,7 +2,6 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = BASE_DIR / "frontend"
-RAW_HTML_DIR = BASE_DIR / "data" / "raw_html"
 
 DB_NAME = "real_estate_db"
 EMBEDDING_MODEL = "nomic-embed-text"
