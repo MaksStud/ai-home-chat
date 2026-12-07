@@ -1,6 +1,11 @@
 import os
 from dataclasses import dataclass
 
+from dotenv import load_dotenv
+
+# Fill os.environ from .env before the Settings defaults below read it; real environment variables win.
+load_dotenv()
+
 
 @dataclass(frozen=True)
 class Settings:
