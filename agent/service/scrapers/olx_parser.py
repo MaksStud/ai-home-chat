@@ -1,8 +1,6 @@
-import hashlib
 import logging
 import re
 import time
-from pathlib import Path
 from types import TracebackType
 from typing import Any, Callable
 from urllib.parse import quote, urlencode, urljoin
@@ -13,7 +11,7 @@ from curl_cffi import requests
 from agent.models.home import Home
 from core.constants import (
     ACCEPT_LANGUAGE, CITY_SLUGS, DEFAULT_MAX_ITEMS, FETCH_DELAY_SECONDS, FETCH_TIMEOUT_SECONDS, OLX_BASE_URL,
-    OLX_CATEGORY_PATH, OLX_NOTHING_FOUND_TEXT, OLX_RANGE_FILTERS, PETS_VALUES, RAW_HTML_DIR, ROOMS_SLUGS,
+    OLX_CATEGORY_PATH, OLX_NOTHING_FOUND_TEXT, OLX_RANGE_FILTERS, PETS_VALUES, ROOMS_SLUGS,
 )
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -58,14 +56,12 @@ PARAMETER_FIELDS: dict[str, tuple[str, Callable[[str], Any]]] = {
 class OlxParser:
     """Збирає оголошення про оренду з OLX.ua: сторінка пошуку -> сторінки оголошень -> об'єкти :class:`Home`."""
 
-    def __init__(self, max_items: int = DEFAULT_MAX_ITEMS, raw_dir: Path = RAW_HTML_DIR) -> None:
+    def __init__(self, max_items: int = DEFAULT_MAX_ITEMS) -> None:
         """Відкриває HTTP-сесію з імітацією Chrome.
 
         :param max_items: Максимальна кількість оголошень для збору.
-        :param raw_dir: Директорія, куди зберігаються оригінальні HTML-файли оголошень.
         """
         self.max_items = max_items
-        self.raw_dir = raw_dir
         self.session = requests.Session(impersonate="chrome")
         self.session.headers.update({"Accept-Language": ACCEPT_LANGUAGE})
 
@@ -78,7 +74,7 @@ class OlxParser:
         self.session.close()
 
     def search(self, city: str, price_from: int, price_to: int, filters: dict[str, Any]) -> list[Home]:
-        """Знаходить оголошення, зберігає їхній HTML на диск і парсить їх.
+        """Знаходить оголошення і парсить їх.
 
         Оголошення, які не вдалося завантажити чи розібрати, логуються й пропускаються.
 
@@ -101,7 +97,7 @@ class OlxParser:
             try:
                 time.sleep(FETCH_DELAY_SECONDS)
                 html = self._fetch(url, referer=search_url)
-                homes.append(self.parse_home(html, url, self._save_html(url, html)))
+                homes.append(self.parse_home(html, url))
             except Exception as exc:
                 logger.error("Skipping %s: %s", url, exc)
 
@@ -172,12 +168,11 @@ class OlxParser:
 
         return urls
 
-    def parse_home(self, html: str, url: str, raw_file_path: str | None = None) -> Home:
+    def parse_home(self, html: str, url: str) -> Home:
         """Парсить сторінку оголошення.
 
         :param html: HTML сторінки оголошення.
         :param url: URL оголошення.
-        :param raw_file_path: Куди збережено оригінальний HTML, якщо збережено.
         :returns: Розібране оголошення.
         """
         soup = BeautifulSoup(html, "lxml")
@@ -197,7 +192,6 @@ class OlxParser:
             photo_ulr=self._parse_photo(soup),
             url=url,
             description=description,
-            raw_file_path=raw_file_path,
             is_owner="бізнес" not in flags or "власник" in f"{name} {(description or '')[:50]}".lower(),
             no_commission="без комісії" in flags,
             **self._parse_parameters(texts),
@@ -207,15 +201,6 @@ class OlxParser:
         response = self.session.get(url, headers={"Referer": referer}, timeout=FETCH_TIMEOUT_SECONDS)
         response.raise_for_status()
         return response.text
-
-    def _save_html(self, url: str, html: str) -> str:
-        slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", url.rstrip("/").split("/")[-1].replace(".html", ""))
-        url_hash = hashlib.md5(url.encode("utf-8")).hexdigest()[:8]
-        path = self.raw_dir / f"{slug or 'ad'}_{url_hash}.html"
-
-        self.raw_dir.mkdir(parents=True, exist_ok=True)
-        path.write_text(html, encoding="utf-8")
-        return str(path)
 
     @staticmethod
     def _text(soup: BeautifulSoup, test_id: str, separator: str = " ") -> str:

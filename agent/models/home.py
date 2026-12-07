@@ -29,7 +29,6 @@ class Home:
     no_commission: bool = False
     is_owner: bool = True
     description: str | None = None
-    raw_file_path: str | None = None
 
     def to_full_text(self) -> str:
         """Подає оголошення звичайним текстом для збереження та векторизації.
