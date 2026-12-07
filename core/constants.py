@@ -8,6 +8,8 @@ EMBEDDING_MODEL = "nomic-embed-text"
 VECTOR_DIMENSIONS = 768
 CHUNK_SIZE = 500
 CHUNK_OVERLAP = 80
+# A sentence break (". ") is tried before a plain space so chunks end on whole sentences where possible.
+CHUNK_SEPARATORS: list[str] = ["\n\n", "\n", ". ", " ", ""]
 
 OLX_BASE_URL = "https://www.olx.ua"
 OLX_CATEGORY_PATH = "/d/uk/nedvizhimost/kvartiry/dolgosrochnaya-arenda-kvartir"
