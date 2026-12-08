@@ -66,7 +66,8 @@ WISH_FILTERS: tuple[str, ...] = (
 SEARCH_NOT_FOUND_TEXT = "За запитом оголошень не знайдено."
 NO_SAVED_HOMES_TEXT = "У базі даних ще немає збережених оголошень або нічого не знайдено."
 
-GEMINI_MAX_RETRIES = 6  # retries with a pause on 429 from the free tier
+LLM_MAX_RETRIES = 6  # retries with a pause on 429/503 from busy or free-tier cloud models
+ANTHROPIC_MAX_TOKENS = 16000  # room for the long Markdown final answer without hitting HTTP timeouts
 GENERATOR_TEMPERATURE = 0.1
 JUDGE_TEMPERATURE = 0.0
 

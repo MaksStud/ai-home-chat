@@ -19,6 +19,8 @@ class Settings:
     judge_provider: str = os.getenv("JUDGE_PROVIDER", "ollama").strip().lower()
     gemini_model: str = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
     gemini_judge_model: str = os.getenv("GEMINI_JUDGE_MODEL", "gemini-3.5-flash-lite")
+    anthropic_model: str = os.getenv("ANTHROPIC_MODEL", "claude-haiku-5-5")
+    anthropic_judge_model: str = os.getenv("ANTHROPIC_JUDGE_MODEL", "claude-sonnet-5-5")
     graph_min_score: int = int(os.getenv("GRAPH_MIN_SCORE", "75"))
     graph_max_iterations: int = int(os.getenv("GRAPH_MAX_ITERATIONS", "3"))
     hallucination_max_retries: int = int(os.getenv("HALLUCINATION_MAX_RETRIES", "1"))
