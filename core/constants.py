@@ -2,13 +2,14 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = BASE_DIR / "frontend"
-RAW_HTML_DIR = BASE_DIR / "data" / "raw_html"
 
 DB_NAME = "real_estate_db"
 EMBEDDING_MODEL = "nomic-embed-text"
 VECTOR_DIMENSIONS = 768
 CHUNK_SIZE = 500
 CHUNK_OVERLAP = 80
+# A sentence break (". ") is tried before a plain space so chunks end on whole sentences where possible.
+CHUNK_SEPARATORS: list[str] = ["\n\n", "\n", ". ", " ", ""]
 
 OLX_BASE_URL = "https://www.olx.ua"
 OLX_CATEGORY_PATH = "/d/uk/nedvizhimost/kvartiry/dolgosrochnaya-arenda-kvartir"
@@ -65,7 +66,8 @@ WISH_FILTERS: tuple[str, ...] = (
 SEARCH_NOT_FOUND_TEXT = "За запитом оголошень не знайдено."
 NO_SAVED_HOMES_TEXT = "У базі даних ще немає збережених оголошень або нічого не знайдено."
 
-GEMINI_MAX_RETRIES = 6  # retries with a pause on 429 from the free tier
+LLM_MAX_RETRIES = 6  # retries with a pause on 429/503 from busy or free-tier cloud models
+ANTHROPIC_MAX_TOKENS = 16000  # room for the long Markdown final answer without hitting HTTP timeouts
 GENERATOR_TEMPERATURE = 0.1
 JUDGE_TEMPERATURE = 0.0
 

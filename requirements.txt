@@ -11,3 +11,5 @@ langgraph==1.2.24
 langchain-google-genai==4.5.2
 langchain==1.5.2
 langchain-mongodb==0.12.1
+python-dotenv==1.2.4
+langchain-anthropic==1.9.0

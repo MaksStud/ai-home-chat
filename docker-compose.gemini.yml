@@ -16,7 +16,7 @@ services:
     restart: unless-stopped
 
   ollama:
-    image: ollama/ollama:latest
+    image: alpine/ollama:latest
     container_name: laba1_ollama
     ports:
       - "11434:11434"
@@ -30,7 +30,7 @@ services:
     restart: unless-stopped
 
   ollama-pull:
-    image: ollama/ollama:latest
+    image: alpine/ollama:latest
     container_name: laba1_ollama_pull
     environment:
       - OLLAMA_HOST=http://ollama:11434
